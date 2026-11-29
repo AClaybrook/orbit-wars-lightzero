@@ -508,3 +508,39 @@ This log tracks calibrated **Kaggle-equivalent Elo** estimates (anchored against
   - `Gen 21B Pure` (`v2_ep3`): 2P vs `#2` `0–0–4` (`56.68 ms` mean / `74.50 ms` p95 / `125.46 ms` max); 4P FFA vs `3× subham_v14` `7–0–1 (87.5%, AvgRank=1.25)`.
   - `Gen 21AB Combo`: 2P vs `#2` `2–0–2 (50.0%)` (`164.83 ms` mean / `259.64 ms` p95 / `292.22 ms` max); 4P FFA vs `3× subham_v14` **`8–0–0 (100.0%, AvgRank=1.00)`** (`190.99 ms` mean / `297.43 ms` p95 / `387.00 ms` max).
 - **Checkpoint Promotion:** `checkpoints/planet_transformer_best.pt` stays on `Gen 15B` to preserve the `100%` (`8–0–0`) 4P FFA Pure gate; `Gen 21B v2_ep3` is tracked separately as `checkpoints/planet_transformer_gen21b_ei.pt` (new 2P strictly-unseen Pure champion at `+4.5 pp` over `Gen 15B` across `500–899`, and policy backbone of `#1` `Gen 21AB Combo`).
+
+---
+
+## Generation 22A & 22B — Fast-Rollout `fv=3` ValueNet v2, EI Round 2 & Untouched `Lockbox200_v2` (`1000–1199`) Showdown (2026-11-29)
+
+- **Infrastructure (`orbit_wars_bot/planet_transformer.py`, `orbit_wars_bot/orbit_search.py`, `scripts/evaluate.py`, `tests/test_orbit_search.py`):**
+  - Added backward-compatible `tl_channels=128, tl_blocks=4, tl_kernel=5` args to `PlanetTimelineTransformer` (stored in `config` only when non-default).
+  - Added optional `rollout_checkpoint_path`, `_predict_rollout_batch`, adaptive measured replan budgeting, and unrestricted `K=6/8` candidate cap on `n > 28` maps when a fast rollout model is active inside `OrbitSearchAgent`; wired `policy|value|rollout` spec parsing into `scripts/evaluate.py` (`78 passed in 29.24s` across all 8 test modules).
+- **Wave 22A-1 — Fast Rollout Policy (`checkpoints/planet_rollout_gen22.pt`, `1.27M`, `av=3, tl_ch=64/b3/k3, fv=2`):**
+  - Distilled strictly from `Gen 21B Pure` `4× rot` soft labels over `71,914` C++ boards (`560g`: `240g` vs `#2`, `180g` SP/vs `15B`, `140g` 4P FFA; zero `#2` action labels): `val_kl = 0.0462, all_agree = 89.50%, launch_f1 = 84.88%, tgt_acc = 85.10%, val_vsign = 80.22%`, **`B=12` CPU 1T = `21.31 ms`** (`~2.7×` faster than `4.67M`).
+- **Wave 22A-2 — `fv=3` ValueNet v2 (`checkpoints/planet_value_gen22.pt`, `2.50M`, `av=3, tl_ch=64/b3/k3, fv=3`):**
+  - Trained on `222,085` `fv=3` boards (`205,264` train / `16,821` game-disjoint val across `600g` `Gen 21B` vs `#2` dense early, `800g` `Gen 21B` SP/league dense early, `220g` search + counterfactual branch rollouts, and `360g` 4P FFA; `B=12` CPU 1T = `26.82 ms`).
+  - Apples-to-apples vs. `Gen 21 ValueNet (fv=2)`: `val_score = 0.57204` vs `0.58432`, `2p_all = 0.5388 (77.6%)` vs `0.5513 (76.79%)`, `2p_early (<35) = 0.9808 (55.2%)` vs `1.0114 (52.81%)`, `2p_midlate = 0.3639 (86.5%)` vs `0.3692 (86.28%)`, `2p_search_b3 = 0.4300 (81.3%)` vs `0.4596 (79.97%)`, `4p_all = 0.4279 (81.3% sign, 81.3% auc)` vs `0.4172 (80.36% sign, 81.71% auc)` on `4P SP` val.
+- **Wave 22A Search Benchmarks (`g22a_k6_h16`: `Gen 21B` + `ValueNet v2` + `FastRollout`, `K=6, H=16, replan=(4,8,12), budget=0.23`):**
+  - **`Hold48` (`400–447` vs `#2`):** `gen21ab_combo` `16–0–32 (33.3%)` → `g22a_val22_only` `18–0–30 (37.5%)` → **`g22a_k6_h16` `21–0–27 (43.8%, b400=13/24 b424=8/24, avg_t=190.9)`** (`g22a_k6_h14`: `41.7%`, `g22a_k8_h16`: `41.7%`, `g22a_k6_h16_m06`: `33.3%`).
+  - **`20g` Unseen Mirrors (`990–999`):** **`14–0–6 (70.0%)`** vs `Gen 21B Pure`, `11–0–9 (55.0%)` vs `Gen 15B Pure`.
+  - **`Unseen200` (`500–699` vs `#2`):** **`70–0–130 (35.0%)`** (`b500=18 b550=16 b600=18 b650=18 | P0=28 P1=42 | avg_t=182.7`).
+  - **Solo 1T (`g22a_k6_h16`):** 2P `3–0–1 (75.0%)` at `143.94 ms` mean / `230.04 ms` p95 / `265.08 ms` max; 4P FFA **`8–0–0 (100.0%, AvgRank=1.00)`** at `127.93 ms` mean / `236.46 ms` p95 / `276.33 ms` max.
+- **Wave 22B — EI Round 2 (`checkpoints/planet_transformer_gen22b_ei.pt`, `v2_ep4`):**
+  - Collected `36,640` boards (`760` `g22a_k6_h16` teacher games: `420g` vs `#2` [`155/420 = 36.9%`], `200g` vs `21B`/`15B` [`110/200 = 55.0%`], `140g` 4P FFA [`107/140 = 76.4%`]; `4,087` winning override boards / `13,347` override planets).
+  - Gentle `v2` DirectML distillation (`lr=1e-5`, `max_to_hold_mult=1.8`, `win_ov_boost=2.0`, `win_board_w=1.25`, `1.5×` 4P) fixed `v1`'s `to_hold_mult=2.911` HOLD drift (`86.4–87.3%` agree): **`v2_ep4`** hit `anc_agree = 91.83%, anc_lr = 34.07%, ov_win_flip = 22.45%, vsign = 82.2%`, `Hold48 = 16–0–32 (33.3%)`, **`Mirror vs Gen 21B = 14–0–6 (70.0%)`**, **`Unseen200 (500–699) = 67–0–133 (33.5%, P0=33/100 P1=34/100)`**.
+  - **Solo 1T (`gen22b_pure` `v2_ep4` & `gen22ab_combo`):**
+    - `Gen 22B Pure`: 2P `2–0–2 (50.0%)` at **`51.12 ms` mean / `64.82 ms` p95 / `79.70 ms` max**; 4P FFA vs `3× subham_v14` **`8–0–0 (100.0%, AvgRank=1.00)`** at **`58.58 ms` mean / `71.05 ms` p95 / `112.42 ms` max** (restoring `100%` 4P Pure from `Gen 21B`'s `7–0–1`).
+    - `Gen 22AB Combo`: 2P `1–0–3` at `137.42 ms` mean / `225.44 ms` p95 / `266.20 ms` max (`-34.2 ms` p95 vs `Gen 21AB Combo`); 4P FFA **`8–0–0 (100.0%, AvgRank=1.00)`** at `154.23 ms` mean / `232.60 ms` p95 (`-64.8 ms` p95 vs `Gen 21AB Combo`).
+- **Untouched `Lockbox200_v2` (`seeds 1000–1199`) 6-Contender Showdown vs `#2 Hober Malloc (1800.1)`:**
+
+  | Contender | `Lockbox200_v2` (`1000–1199`) | Block Splits (`1000/1050/1100/1150`) | Anchored Elo | `500–699` + `1000–1199` (`400g`) | `500–899` + `1000–1199` (`600g`) |
+  |---|---|---|---|---|---|
+  | **`Gen 15B Pure` (`planet_transformer_best.pt`)** | **`62–0–138 (31.0%)`** | `15 / 22 / 12 / 13` | **`1661`** | **`122/400 (30.5%)`** | **`170/600 (28.3%)`** |
+  | **`Gen 21AB Combo`** | **`59–0–141 (29.5%)`** | `16 / 17 / 10 / 16` | **`1649`** | — | — |
+  | **`Gen 22AB Combo` (`v2_ep4` + `ValueNet v2` + `FastRollout`)** | **`59–0–141 (29.5%)`** | `12 / 19 / 13 / 15` | **`1649`** | — | — |
+  | **`Gen 22B Pure` (`planet_transformer_gen22b_ei.pt`)** | `52–0–148 (26.0%)` | `11 / 19 / 10 / 12` | `1618` | `119/400 (29.8%)` | — |
+  | **`Gen 22A Search` (`g22a_k6_h16`)** | `52–0–148 (26.0%)` | `13 / 16 / 10 / 13` | `1618` | `122/400 (30.5%)` | — |
+  | **`Gen 21B Pure` (`planet_transformer_gen21b_ei.pt`)** | `42–0–158 (21.0%)` | `11 / 15 / 4 / 12` | `1570` | `105/400 (26.2%)` | `168/600 (28.0%)` |
+
+- **Honest Takeaway & Checkpoint Promotion:** `Gen 22B Pure` strictly improved over `Gen 21B Pure` (`+5.0 pp` on `Lockbox200_v2`, `+3.5 pp` on `400g`, `14–0–6` head-to-head, `8–0–0` vs `7–0–1` 4P FFA), and `Gen 22AB Combo` cut search 1T p95 latency by `34–65 ms` while keeping `8–0–0` 4P FFA. Across `600g` of fresh seeds, however, `Gen 15B` (`170/600 = 28.3%`, `62/200` on `1000–1199`) remains statistically neck-and-neck / slightly ahead in 2P pure generalization while `Gen 22AB Combo` / `Gen 21AB Combo` sit in a `~29.5–33.5%` (`~1649–1681` Elo) search plateau. Therefore **`checkpoints/planet_transformer_best.pt` stays on `Gen 15B`**, while `checkpoints/planet_rollout_gen22.pt`, `checkpoints/planet_value_gen22.pt`, and `checkpoints/planet_transformer_gen22b_ei.pt` are tracked separately.

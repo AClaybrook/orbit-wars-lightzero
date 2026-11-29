@@ -285,3 +285,83 @@ def test_orbit_search_external_value_model_and_multi_replan(tmp_path):
     fn = resolve_agent(f"orbit_search_t53:{CKPT_BEST}|{tiny_val}")
     moves_resolved = fn(sim2.to_observation(player=0), {"shipSpeed": 2.0})
     assert isinstance(moves_resolved, list)
+
+
+@pytest.mark.skipif(not CKPT_BEST.is_file(), reason="Missing planet_transformer_best.pt checkpoint")
+def test_orbit_search_fast_rollout_and_compact_av3_value_model(tmp_path):
+    import torch
+    from orbit_wars_bot.planet_transformer import PlanetTimelineTransformer
+
+    val_model = PlanetTimelineTransformer(
+        timeline_dim=14,
+        d_model=48,
+        n_heads=2,
+        n_layers=2,
+        dim_ff=96,
+        feature_version=3,
+        arch_version=3,
+        tl_channels=64,
+        tl_blocks=3,
+        tl_kernel=3,
+    )
+    roll_model = PlanetTimelineTransformer(
+        timeline_dim=14,
+        d_model=48,
+        n_heads=2,
+        n_layers=2,
+        dim_ff=96,
+        feature_version=2,
+        arch_version=3,
+        target_cond_launch=True,
+        tl_channels=64,
+        tl_blocks=3,
+        tl_kernel=3,
+    )
+    assert val_model.config.get("tl_channels") == 64
+    assert val_model.config.get("tl_blocks") == 3
+    assert val_model.config.get("tl_kernel") == 3
+
+    tiny_val = tmp_path / "compact_val.pt"
+    tiny_roll = tmp_path / "compact_roll.pt"
+    torch.save({"model_config": val_model.config, "model_state_dict": val_model.state_dict()}, tiny_val)
+    torch.save({"model_config": roll_model.config, "model_state_dict": roll_model.state_dict()}, tiny_roll)
+
+    # Verify save/reload round-trip + value_only=True
+    rckpt = torch.load(tiny_val, map_location="cpu", weights_only=False)
+    reloaded_val = PlanetTimelineTransformer(**rckpt["model_config"]).eval()
+    reloaded_val.load_state_dict(rckpt["model_state_dict"])
+    with torch.no_grad():
+        pf = torch.randn(2, 12, 22)
+        tf = torch.randn(2, 12, 20, 14)
+        ef = torch.randn(2, 12, 12, 12)
+        pm = torch.ones(2, 12, dtype=torch.bool)
+        _, _, v_out = reloaded_val(pf, tf, ef, pm, compute_frac=False, value_only=True)
+        assert v_out.shape == (2,)
+
+    agent = OrbitSearchAgent(
+        CKPT_BEST,
+        value_checkpoint_path=tiny_val,
+        rollout_checkpoint_path=tiny_roll,
+        max_candidates=6,
+        rollout_horizon=16,
+        replan_steps=(4, 8, 12),
+    )
+    assert agent.value_model is not agent.model
+    assert agent.rollout_model is not agent.model
+    assert agent.value_feature_version == 3
+    assert agent.rollout_feature_version == 2
+    assert agent.replan_steps_tuple == (4, 8, 12)
+
+    sim2 = CppFastOrbitSim.from_seed(200, num_agents=2, max_steps=500)
+    sim2.step_n(55)
+    info2 = agent.act_with_search_info(sim2.to_observation(player=0))
+    assert "moves" in info2 and 0 <= int(info2["chosen_idx"]) < len(info2["candidates"])
+
+    sim4 = CppFastOrbitSim.from_seed(77, num_agents=4, max_steps=500)
+    sim4.step_n(25)
+    moves4 = agent.act(sim4.to_observation(player=2))
+    assert isinstance(moves4, list)
+
+    fn = resolve_agent(f"orbit_search_t53:{CKPT_BEST}|{tiny_val}|{tiny_roll}")
+    moves_resolved = fn(sim2.to_observation(player=0), {"shipSpeed": 2.0})
+    assert isinstance(moves_resolved, list)
