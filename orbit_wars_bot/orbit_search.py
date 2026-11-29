@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from orbit_wars_bot.fast_sim_cpp import HAS_ORBIT_SIM_CPP, CppFastOrbitSim
 from orbit_wars_bot.physics import DEFAULT_EPISODE_STEPS, DEFAULT_SHIP_SPEED
@@ -137,6 +138,7 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
         checkpoint_path: str | Path,
         *,
         value_checkpoint_path: Optional[str | Path] = None,
+        rollout_checkpoint_path: Optional[str | Path] = None,
         launch_threshold: float = 0.53,
         use_rot_tta: bool = True,
         use_d4_tta: bool = True,
@@ -214,6 +216,25 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
             self.value_timeline_dim = self.timeline_dim
             self.value_checkpoint_path = None
             self._val_param_ratio = 1.0
+
+        pol_params = max(1, sum(p.numel() for p in self.model.parameters()))
+        if rollout_checkpoint_path is not None:
+            rckpt = torch.load(str(rollout_checkpoint_path), map_location=self.device, weights_only=False)
+            rcfg = rckpt.get("model_config", {})
+            self.rollout_model = PlanetTimelineTransformer(**rcfg).to(self.device)
+            self.rollout_model.load_state_dict(rckpt["model_state_dict"])
+            self.rollout_model.eval()
+            self.rollout_feature_version = int(rcfg.get("feature_version", 1))
+            self.rollout_timeline_dim = int(rcfg.get("timeline_dim", TIMELINE_FEAT_DIM))
+            self.rollout_checkpoint_path: Optional[str] = str(rollout_checkpoint_path)
+            roll_params = sum(p.numel() for p in self.rollout_model.parameters())
+            self._rollout_param_ratio = min(1.0, float(roll_params) / float(pol_params))
+        else:
+            self.rollout_model = self.model
+            self.rollout_feature_version = self.feature_version
+            self.rollout_timeline_dim = self.timeline_dim
+            self.rollout_checkpoint_path = None
+            self._rollout_param_ratio = 1.0
 
     def _build_surgical_candidates(
         self,
@@ -377,7 +398,11 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
             return candidates, log_priors, cand_overrides, False
 
         proposals.sort(key=lambda x: x[0], reverse=True)
-        cap_k = min(self.max_candidates, 3 if n > 28 else self.max_candidates)
+        cap_k = (
+            self.max_candidates
+            if self.rollout_checkpoint_path is not None
+            else min(self.max_candidates, 3 if n > 28 else self.max_candidates)
+        )
 
         for _, ov in proposals:
             mv = self._decode_plan(
@@ -482,6 +507,85 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
             if n_i == 0:
                 vals_np[idx_b] = 0.0
         return vals_np
+
+    @torch.no_grad()
+    def _predict_rollout_batch(
+        self,
+        encs: Sequence[EncodedPlanetState],
+        *,
+        compute_frac: Optional[bool] = None,
+    ) -> Tuple[List[np.ndarray], List[np.ndarray], np.ndarray]:
+        """Run a batched policy forward pass through ``self.rollout_model``."""
+        if self.rollout_model is self.model:
+            return self.predict_batch(encs, compute_frac=compute_frac, value_only=False)
+
+        b_size = len(encs)
+        if b_size == 0:
+            return [], [], np.zeros((0,), dtype=np.float32)
+
+        ns = [len(e.planet_ids) for e in encs]
+        max_n = max(ns)
+        if max_n == 0:
+            empty_p = [np.zeros((0, 1), dtype=np.float32) for _ in range(b_size)]
+            empty_f = [np.zeros((0, 0), dtype=np.float32) for _ in range(b_size)]
+            return empty_p, empty_f, np.zeros((b_size,), dtype=np.float32)
+
+        if all(n_i == max_n for n_i in ns):
+            pf_np = np.stack([e.planet_feats for e in encs], axis=0)
+            tf_np = np.stack([e.timeline_feats[..., : self.rollout_timeline_dim] for e in encs], axis=0)
+            ef_np = np.stack([e.edge_feats for e in encs], axis=0)
+            le_np = np.stack([e.legal_edges for e in encs], axis=0)
+            pm_np = np.ones((b_size, max_n), dtype=bool)
+        else:
+            pf_np = np.zeros((b_size, max_n, PLANET_FEAT_DIM), dtype=np.float32)
+            tf_np = np.zeros((b_size, max_n, TIMELINE_HORIZON, self.rollout_timeline_dim), dtype=np.float32)
+            ef_np = np.zeros((b_size, max_n, max_n, EDGE_FEAT_DIM), dtype=np.float32)
+            le_np = np.zeros((b_size, max_n, max_n), dtype=bool)
+            pm_np = np.zeros((b_size, max_n), dtype=bool)
+            for idx_b, (e, n_i) in enumerate(zip(encs, ns)):
+                if n_i > 0:
+                    pf_np[idx_b, :n_i] = e.planet_feats
+                    tf_np[idx_b, :n_i] = e.timeline_feats[..., : self.rollout_timeline_dim]
+                    ef_np[idx_b, :n_i, :n_i] = e.edge_feats
+                    le_np[idx_b, :n_i, :n_i] = e.legal_edges
+                    pm_np[idx_b, :n_i] = True
+                else:
+                    pm_np[idx_b, 0] = True
+
+        want_frac = (not self.force_all_in) if compute_frac is None else bool(compute_frac)
+        le_t = torch.from_numpy(le_np).to(self.device)
+        logits, fracs, vals = self.rollout_model(
+            torch.from_numpy(pf_np).to(self.device),
+            torch.from_numpy(tf_np).to(self.device),
+            torch.from_numpy(ef_np).to(self.device),
+            torch.from_numpy(pm_np).to(self.device),
+            legal_edges=le_t,
+            compute_frac=want_frac,
+            value_only=False,
+        )
+        vals_np = vals.cpu().numpy().astype(np.float32, copy=False)
+        for idx_b, n_i in enumerate(ns):
+            if n_i == 0:
+                vals_np[idx_b] = 0.0
+
+        hold_ones = torch.ones((b_size, max_n, 1), dtype=torch.bool, device=self.device)
+        mask = torch.cat([hold_ones, le_t], dim=-1)
+        probs_all = F.softmax(logits.masked_fill(~mask, -1e9), dim=-1).cpu().numpy()
+        fracs_all = fracs.cpu().numpy() if fracs is not None else None
+
+        probs_list: List[np.ndarray] = []
+        fracs_list: List[np.ndarray] = []
+        for idx_b, n_i in enumerate(ns):
+            if n_i == 0:
+                probs_list.append(np.zeros((0, 1), dtype=np.float32))
+                fracs_list.append(np.zeros((0, 0), dtype=np.float32))
+            else:
+                probs_list.append(probs_all[idx_b, :n_i, : n_i + 1])
+                if fracs_all is not None:
+                    fracs_list.append(fracs_all[idx_b, :n_i, :n_i])
+                else:
+                    fracs_list.append(np.ones((n_i, n_i), dtype=np.float32))
+        return probs_list, fracs_list, vals_np
 
     def _run_leaf_rot_refine(
         self,
@@ -622,7 +726,7 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
                 obs,
                 player=opp_id,
                 max_speed=max_speed,
-                feature_version=self.feature_version,
+                feature_version=self.rollout_feature_version,
                 shared_physics=shared0,
             )
             if np.any(opp_enc.owned_mask):
@@ -632,8 +736,8 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
                 opp_moves_t0[opp_id] = []
 
         if opp_encs_t0:
-            o_probs_l, o_fracs_l, _ = self.predict_batch(
-                opp_encs_t0, compute_frac=not self.force_all_in, value_only=False
+            o_probs_l, o_fracs_l, _ = self._predict_rollout_batch(
+                opp_encs_t0, compute_frac=not self.force_all_in
             )
             for opp_id, opp_enc, o_p, o_f in zip(opp_ids_active, opp_encs_t0, o_probs_l, o_fracs_l):
                 opp_moves_t0[opp_id] = self._decode_plan(
@@ -661,9 +765,23 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
 
         use_sym = self.symmetric_value and (n_players == 2)
         need_nn_leaf = self.neural_value_weight > 1e-6
-        est_replan_sec = max(0.025, dt_root * 0.65 * (k_cand / 4.0) * (2 if n_players == 2 else 1) / 2.0)
+        roll_cost_scale = min(
+            1.0,
+            max(0.18, self._rollout_param_ratio * (0.55 if getattr(self.rollout_model, "tl_channels", 128) <= 64 else 1.0)),
+        )
+        val_cost_scale = min(
+            1.0,
+            max(0.18, self._val_param_ratio * (0.55 if getattr(self.value_model, "tl_channels", 128) <= 64 else 1.0)),
+        )
+        est_replan_sec = max(
+            0.012 if self.rollout_checkpoint_path is not None else 0.025,
+            dt_root * 0.65 * (k_cand / 4.0) * (2 if n_players == 2 else 1) / 2.0 * roll_cost_scale,
+        )
         est_leaf_sec = (
-            max(0.010, est_replan_sec * (0.85 if use_sym else 0.50) * max(0.25, self._val_param_ratio))
+            max(
+                0.008 if getattr(self.value_model, "tl_channels", 128) <= 64 else 0.010,
+                dt_root * 0.65 * (k_cand / 4.0) * (2 if n_players == 2 else 1) / 2.0 * (0.85 if use_sym else 0.50) * val_cost_scale,
+            )
             if need_nn_leaf
             else 0.004
         )
@@ -674,6 +792,7 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
             if seg_len <= 0:
                 continue
             if time.perf_counter() + est_replan_sec + est_leaf_sec < deadline:
+                t_rp = time.perf_counter()
                 req_meta: List[Tuple[int, int, EncodedPlanetState]] = []
                 step_acts_all: List[List[List[List[float]]]] = [
                     [[] for _ in range(n_players)] for _ in range(k_cand)
@@ -687,16 +806,15 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
                             None,
                             player=pid_cur,
                             max_speed=max_speed,
-                            feature_version=self.feature_version,
+                            feature_version=self.rollout_feature_version,
                             shared_physics=sh,
                         )
                         if np.any(m_enc.owned_mask):
                             req_meta.append((idx_c, pid_cur, m_enc))
                 if req_meta:
-                    m_probs_l, m_fracs_l, _ = self.predict_batch(
+                    m_probs_l, m_fracs_l, _ = self._predict_rollout_batch(
                         [m[2] for m in req_meta],
                         compute_frac=not self.force_all_in,
-                        value_only=False,
                     )
                     for (idx_c, pid_cur, m_enc), m_p, m_f in zip(req_meta, m_probs_l, m_fracs_l):
                         step_acts_all[idx_c][pid_cur] = self._decode_plan(
@@ -708,6 +826,7 @@ class OrbitSearchAgent(SearchPlanetTransformerAgent):
                             max_speed=max_speed,
                         )
                 self._step_sims_burst(sims, step_acts_all, n_empty_after=seg_len - 1, is_cpp=is_cpp)
+                est_replan_sec = max(0.008, time.perf_counter() - t_rp)
             else:
                 rem_all = self.rollout_horizon - cur_tick
                 if rem_all > 0:

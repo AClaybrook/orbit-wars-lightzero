@@ -751,6 +751,9 @@ class PlanetTimelineTransformer(nn.Module):
         feature_version: int = 1,
         arch_version: int = 1,
         target_cond_launch: bool = False,
+        tl_channels: int = 128,
+        tl_blocks: int = 4,
+        tl_kernel: int = 5,
     ):
         super().__init__()
         assert d_model % n_heads == 0
@@ -759,6 +762,9 @@ class PlanetTimelineTransformer(nn.Module):
         self.feature_version = int(feature_version)
         self.arch_version = int(arch_version)
         self.target_cond_launch = bool(target_cond_launch)
+        self.tl_channels = int(tl_channels)
+        self.tl_blocks = int(tl_blocks)
+        self.tl_kernel = int(tl_kernel)
         self.n_heads = int(n_heads)
         self.head_dim = int(d_model // n_heads)
         self.config = {
@@ -778,19 +784,23 @@ class PlanetTimelineTransformer(nn.Module):
             self.config["arch_version"] = self.arch_version
         if self.target_cond_launch:
             self.config["target_cond_launch"] = True
+        if self.tl_channels != 128:
+            self.config["tl_channels"] = self.tl_channels
+        if self.tl_blocks != 4:
+            self.config["tl_blocks"] = self.tl_blocks
+        if self.tl_kernel != 5:
+            self.config["tl_kernel"] = self.tl_kernel
 
         # 1D-CNN encoder over the 20-step arrival & ownership timeline per planet
         if self.arch_version >= 3:
             tl_in_ch = timeline_dim + 5  # + [lin_ships, lin_my_in, lin_en_in, lin_cap, prod]
             self.timeline_blocks = nn.ModuleList(
                 [
-                    _ResConv1dBlock(tl_in_ch, 128, kernel_size=5),
-                    _ResConv1dBlock(128, 128, kernel_size=5),
-                    _ResConv1dBlock(128, 128, kernel_size=5),
-                    _ResConv1dBlock(128, 128, kernel_size=5),
+                    _ResConv1dBlock(tl_in_ch if i == 0 else self.tl_channels, self.tl_channels, kernel_size=self.tl_kernel)
+                    for i in range(max(1, self.tl_blocks))
                 ]
             )
-            tl_pool_dim = 256
+            tl_pool_dim = 2 * self.tl_channels
         elif self.arch_version >= 2:
             self.timeline_blocks = nn.ModuleList(
                 [
@@ -813,6 +823,7 @@ class PlanetTimelineTransformer(nn.Module):
             nn.LayerNorm(d_model),
             nn.GELU(),
         )
+        self._tl_pool_dim = tl_pool_dim
         use_geglu = self.arch_version >= 2
         self.layers = nn.ModuleList(
             [_EdgeBiasedTransformerLayer(d_model, n_heads, dim_ff, edge_dim, use_geglu=use_geglu) for _ in range(n_layers)]
@@ -999,7 +1010,7 @@ class PlanetTimelineTransformer(nn.Module):
                 if not bool(flat_pm.all()):
                     v_idx = flat_pm.nonzero(as_tuple=False).squeeze(-1)
                     if v_idx.numel() == 0:
-                        tl_pool = torch.zeros((B, N, 256), dtype=tl_in.dtype, device=tl_in.device)
+                        tl_pool = torch.zeros((B, N, self._tl_pool_dim), dtype=tl_in.dtype, device=tl_in.device)
                     else:
                         tl_sub = tl_in.index_select(0, v_idx)
                         tv_sub_f = t_valid_f.index_select(0, v_idx)
@@ -1013,9 +1024,9 @@ class PlanetTimelineTransformer(nn.Module):
                         tl_max_raw = tl_h.masked_fill(~tv_sub_bn, neg_inf).amax(dim=-1)
                         tl_max = torch.where(any_v, tl_max_raw, torch.zeros_like(tl_mean))
                         pool_sub = torch.cat([tl_mean, tl_max], dim=-1)
-                        pool_full = torch.zeros((B * N, 256), dtype=pool_sub.dtype, device=pool_sub.device)
+                        pool_full = torch.zeros((B * N, self._tl_pool_dim), dtype=pool_sub.dtype, device=pool_sub.device)
                         pool_full.index_copy_(0, v_idx, pool_sub)
-                        tl_pool = pool_full.view(B, N, 256)
+                        tl_pool = pool_full.view(B, N, self._tl_pool_dim)
                 else:
                     tl_h = tl_in
                     for blk in self.timeline_blocks:
@@ -1024,7 +1035,7 @@ class PlanetTimelineTransformer(nn.Module):
                     any_v = t_valid_bn.any(dim=-1)
                     tl_max_raw = tl_h.masked_fill(~t_valid_bn, neg_inf).amax(dim=-1)
                     tl_max = torch.where(any_v, tl_max_raw, torch.zeros_like(tl_mean))
-                    tl_pool = torch.cat([tl_mean, tl_max], dim=-1).view(B, N, 256)
+                    tl_pool = torch.cat([tl_mean, tl_max], dim=-1).view(B, N, self._tl_pool_dim)
             else:
                 tl_h = tl_in
                 for blk in self.timeline_blocks:
@@ -1033,7 +1044,7 @@ class PlanetTimelineTransformer(nn.Module):
                 any_v = t_valid_bn.any(dim=-1)  # (B*N, 1)
                 tl_max_raw = tl_h.masked_fill(~t_valid_bn, neg_inf).amax(dim=-1)
                 tl_max = torch.where(any_v, tl_max_raw, torch.zeros_like(tl_mean))
-                tl_pool = torch.cat([tl_mean, tl_max], dim=-1).view(B, N, 256)
+                tl_pool = torch.cat([tl_mean, tl_max], dim=-1).view(B, N, self._tl_pool_dim)
         elif self.arch_version >= 2:
             tl = timeline_feats.reshape(B * N, T, Ct).transpose(1, 2)  # (B*N, Ct, T)
             tl_h = tl

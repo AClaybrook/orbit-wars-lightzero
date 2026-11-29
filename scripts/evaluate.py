@@ -233,15 +233,15 @@ def resolve_agent(spec: str, checkpoint: str | None = None, sims: int = 20, time
         from orbit_wars_bot.orbit_search import create_orbit_search_agent
 
         raw_os = arg_os or checkpoint or str(REPO_ROOT / "checkpoints" / "planet_transformer_best.pt")
-        value_ckpt = None
-        if "|" in raw_os:
-            ckpt_path, value_ckpt = [s.strip() for s in raw_os.split("|", 1)]
-        else:
-            ckpt_path = raw_os
+        parts = [s.strip() for s in raw_os.split("|")]
+        ckpt_path = parts[0] or str(REPO_ROOT / "checkpoints" / "planet_transformer_best.pt")
+        value_ckpt = parts[1] if len(parts) > 1 and parts[1] else None
+        rollout_ckpt = parts[2] if len(parts) > 2 and parts[2] else None
         eff_thr = 0.53 if "_t" not in spec.split(":", 1)[0] else thr_os
         return create_orbit_search_agent(
             checkpoint_path=ckpt_path,
             value_checkpoint_path=value_ckpt,
+            rollout_checkpoint_path=rollout_ckpt,
             launch_threshold=eff_thr,
             time_budget_sec=min(0.21, time_budget),
         )
