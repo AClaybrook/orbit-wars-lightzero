@@ -580,3 +580,38 @@ This log tracks calibrated **Kaggle-equivalent Elo** estimates (anchored against
   | `Gen 15B Pure` (`gen15b_grpo`) | `62–0–138 (31.0%)` (`1661.0`) | `58–0–142 (29.0%)` (`1644.6`) | `11 / 14 / 14 / 19` (`P0=29 P1=29`) | `120/400 (30.0%)` | `1,652.9` |
 
 - **Promotion Decision:** **`Gen 23 Pure` (`ep 6`) decisively promoted to [`checkpoints/planet_transformer_best.pt`](../checkpoints/planet_transformer_best.pt)** and archived as `checkpoints/planet_transformer_gen23_kd.pt`. Beat `Gen 15B Pure` in **all 8 of 8 consecutive 50-game unseen blocks** (`+12.5 pp` on `Lockbox200_v2`, `+7.5 pp` on `Lockbox200_v3`, `+10.0 pp` / `+76.8 Elo` over `400g`), holds `80.0%` (`16–0–4`) mirror edge over `Gen 15B`, and preserves **`8–0–0` (`100.0%`)** 4P FFA Pure. Meanwhile uncalibrated `Gen 22 Search` (`36.0%` vs `Gen 23 Pure` `36.5%`) added zero gain atop a stronger `40%` pure backbone.
+
+---
+
+## Generation 24 — Loss-Focused `Gen 23` DAgger Breakthrough (`181/400 = 45.25%` / `1,767` Elo Unseen Pure, Promoted!) (2026-11-30)
+
+- **`Gen 23` vs `Gen 15B` Forensics (`Hold48` `400–447` paired replay):**
+  - Outcome matrix vs `#2 Hober Malloc`: `9` flipped wins, `8` shared wins, `18` persistent losses, `13` regressed. Overall `#2` action parity rose `89.5% -> 90.9%` (`early: 93.4% -> 95.0%`, `mid: 90.5% -> 92.3%`, false-launch `3.1% -> 2.5%`, wrong-target `3.2% -> 2.6%`, `mean_sd_t50: -1.1 -> +0.3`).
+  - On its `9` flipped wins, `Gen 23` reached `94.6%` midgame parity with midgame false-launch cut to `1.4%` (`mean_sd_t50 = +5.2`); remaining `Gen 23` losses concentrated on close maps and late/cliff decisions.
+- **Loss-Focused `Gen 23` Soft-KD DAgger Dataset (`242,009` fresh `fv=2` `#2` boards, `seeds 500000–539999`):**
+  - `229,732` train / `12,277` strictly game-disjoint val (`10,981` 2P + `1,296` 4P; `max_soft_prob_sum_err = 0.00042`).
+  - **4 Fresh Buckets:** `101,479` 2P loss-focused `Gen 23` vs `#2` DAgger (`1,120g`, `457/1,120 = 40.8%` live WR, `74.09%` loss-game boards) + `76,701` 2P `#2` vs `#2` mirror (`320g`) + `37,978` 2P `Gen 23` self-play (`160g`) + `25,851` 4P FFA (`160g`, `45.67%` 1st-place rate).
+- **DirectML Soft-KD Training (`5` epochs resuming `Gen 23`, `~479,056` boards/ep = `100%` fresh Gen 24 + alternating 50% Gen 23 + rotating 33% legacy `r5/r6/r7`, `bs=64, gpu_sleep_ms=30, lr=1.5e-5 -> 8.0e-5 -> 8.0e-6`, `6,466.8s`):**
+  - `ep 0` (`Gen 23` base): `score=0.05664 | g24_kl=0.04959 (all=90.37% f1=88.73% tgt=87.83%) | g23_kl=0.04878 | v4p_kl=0.12425 (all=65.58% f1=92.33%) | r7_kl=0.04829`
+  - `ep 1 -> ep 4`: `score 0.06215 -> 0.05849 -> 0.05589 -> 0.05184` (`g24_kl 0.05540 -> 0.05198 -> 0.04959 -> 0.04554`).
+  - **`ep 5` (`*BEST*`, `score=0.05081`):** `g24_kl = 0.04462` (**`all=90.91%, f1=89.35%, tgt=88.66%`**), `g23_kl = 0.04304` (**`all=90.52%, f1=90.36%, tgt=87.69%`**), `v4p_kl = 0.11144` (`ep 4` min `0.11098`; **`all=67.38%, f1=92.53%, tgt=67.40%`**), `r7_kl = 0.04527` (**`all=90.54%, f1=89.32%, tgt=88.63%`**).
+- **Multi-Epoch Screening (`Hold48` `400–447`, `20g` Mirror vs `Gen 23` `990–999`, `4P FFA` `400–407`):**
+
+  | Checkpoint *(Pure, ZERO search)* | Val `g24_kl` | `Hold48` vs `#2` (`400–447`) | `20g` Mirror vs `Gen 23` | `4P FFA` vs `3× subham_v14` |
+  |---|---:|---|---|---|
+  | `Gen 24 ep 2` | `0.0520` | `17–0–31 (35.4%, 7/24 + 10/24)` | `12–0–8 (60.0%)` | `8–0–0 (100.0%, rank=1.00)` |
+  | `Gen 24 ep 3` | `0.0496` | `18–0–30 (37.5%, 9/24 + 9/24)` | `10–0–10 (50.0%)` | `8–0–0 (100.0%, rank=1.00)` |
+  | `Gen 24 ep 4` | `0.0455` | `21–0–27 (43.8%, 10/24 + 11/24)` | `12–0–8 (60.0%)` | `8–0–0 (100.0%, rank=1.00)` |
+  | **`Gen 24 ep 5` (`*WINNER*`)** | **`0.0446`** | **`25–0–23 (52.1%, 11/24 + 14/24)`** | **`12–0–8 (60.0%)`** | **`8–0–0 (100.0%, rank=1.00)`** |
+
+- **Solo 1-Thread Verification (`Gen 24 Pure` `ep 5`):**
+  - 2P vs `#2` (`200–203`): `4–0–0 (100.0%)`, **`55.27 ms` mean / `69.44 ms` p95 / `115.32 ms` max** (`vs Gen 23 Pure: 60.30 ms mean / 78.70 ms p95`).
+  - 4P FFA vs `3× subham_v14` (`400–407`): **`8–0–0 (100.0%, AvgRank=1.00)`**, **`54.63 ms` mean / `70.35 ms` p95 / `124.66 ms` max** (`vs Gen 23 Pure: 67.19 ms mean / 88.68 ms p95`).
+- **400-Game Unseen Lockbox Results (`Lockbox200_v3` `1200–1399` + Brand-New Untouched `Lockbox200_v4` `1400–1599` vs `#2 Hober Malloc [1800.1]`):**
+
+  | Contender | `Lockbox200_v3` (`1200–1399`) | Block Splits (`v3`) | `Lockbox200_v4` (`1400–1599`) | Block Splits (`v4`) | Combined `400g` (`1200–1599`) | Anchored Elo |
+  |---|---|---|---|---|---|---|
+  | **`Gen 24 Pure` (`planet_transformer_best.pt`)** | **`89–0–111 (44.5%)`** (`1761.7`) | **`26 / 18 / 21 / 24`** (`P0=41 P1=48`) | **`92–0–108 (46.0%)`** (`1772.2`) | **`26 / 22 / 21 / 23`** (`P0=44 P1=48`) | **`181/400 (45.25%)`** | **`1,767.0` (`+51.9`)** |
+  | `Gen 23 Pure` (`gen23_kd`) | `73–0–127 (36.5%)` (`1703.9`) | `20 / 15 / 15 / 23` (`P0=37 P1=36`) | `79–0–121 (39.5%)` (`1726.0`) | `22 / 21 / 17 / 19` (`P0=34 P1=45`) | `152/400 (38.00%)` | `1,715.1` |
+
+- **Promotion Decision:** **`Gen 24 Pure` (`ep 5`) decisively promoted to [`checkpoints/planet_transformer_best.pt`](../checkpoints/planet_transformer_best.pt)** and archived as `checkpoints/planet_transformer_gen24_kd.pt`. Beat `Gen 23 Pure` in **all 8 of 8 consecutive 50-game unseen blocks** (`+8.0 pp` on `Lockbox200_v3`, `+6.5 pp` on untouched `Lockbox200_v4`, `+7.25 pp / +51.9 Elo` over `400g`), holds `60.0%` (`12–0–8`) mirror edge over `Gen 23`, runs faster per turn in 1T inference, and preserves **`8–0–0` (`100.0%`)** 4P FFA Pure.
