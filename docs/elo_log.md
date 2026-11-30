@@ -544,3 +544,39 @@ This log tracks calibrated **Kaggle-equivalent Elo** estimates (anchored against
   | **`Gen 21B Pure` (`planet_transformer_gen21b_ei.pt`)** | `42–0–158 (21.0%)` | `11 / 15 / 4 / 12` | `1570` | `105/400 (26.2%)` | `168/600 (28.0%)` |
 
 - **Honest Takeaway & Checkpoint Promotion:** `Gen 22B Pure` strictly improved over `Gen 21B Pure` (`+5.0 pp` on `Lockbox200_v2`, `+3.5 pp` on `400g`, `14–0–6` head-to-head, `8–0–0` vs `7–0–1` 4P FFA), and `Gen 22AB Combo` cut search 1T p95 latency by `34–65 ms` while keeping `8–0–0` 4P FFA. Across `600g` of fresh seeds, however, `Gen 15B` (`170/600 = 28.3%`, `62/200` on `1000–1199`) remains statistically neck-and-neck / slightly ahead in 2P pure generalization while `Gen 22AB Combo` / `Gen 21AB Combo` sit in a `~29.5–33.5%` (`~1649–1681` Elo) search plateau. Therefore **`checkpoints/planet_transformer_best.pt` stays on `Gen 15B`**, while `checkpoints/planet_rollout_gen22.pt`, `checkpoints/planet_value_gen22.pt`, and `checkpoints/planet_transformer_gen22b_ei.pt` are tracked separately.
+- **Follow-up Zero-Training Check (`Gen 15B + Gen 22 Search`, `g22a_k6_h16`):**
+  - **Solo 1T:** 2P vs `#2` `1–0–3 (25.0%, 152.78 ms mean / 242.37 ms p95 / 263.45 ms max)`; 4P FFA vs `3× subham_v14` **`8–0–0 (100.0%, AvgRank=1.00, 166.17 ms mean / 238.89 ms p95 / 290.79 ms max)`**.
+  - **`Lockbox200_v2` (`1000–1199`):** **`61–0–139 (30.5%, Elo = 1657)`** (`b1000=20/50 b1050=19/50 b1100=9/50 b1150=13/50 | P0=32/100 P1=29/100 | avg_t=184.8`) — tied with `Gen 15B Pure` (`62/200 = 31.0%`), confirming search hit a `~31%` ceiling atop `Gen 15B`.
+
+---
+
+## Generation 23 — Light Track B Scaled `#2` Soft-KD Breakthrough (`160/400 = 40.0%` / `1,730` Elo Unseen Pure, Promoted!) (2026-11-30)
+
+- **Fresh `fv=2` `#2 Hober Malloc` (`rotation_tta=True`) Soft-KD Dataset (`338,130` fresh boards, `seeds 400000–430319`):**
+  - `321,287` train / `16,843` strictly game-disjoint val (`13,847` 2P + `2,996` 4P; `max_soft_prob_sum_err = 0.00042`).
+  - **4 Fresh Buckets:** `123,058` 2P `#2` vs `#2` mirror (40% wide, 30% `T=0.15` early exploration) + `109,416` 2P DAgger (`Gen 15B` & `Gen 22B` vs `#2`, 50% wide) + `48,394` 2P `Gen 15B` vs `Gen 22B` cross-play + `57,262` 4P FFA `#2`-labeled.
+- **DirectML Training (`6` epochs resuming `Gen 15B`, `~483,945` boards/ep = `100%` fresh Gen 23 + `r6` + `r7` + alternating 50% `r5`, `bs=64, gpu_sleep_ms=60, lr=1.5e-4 -> 1.5e-5`, `0` fallbacks):**
+  - `ep 0` (`Gen 15B` base): `score=0.21008 | v2p_kl=0.06925 (all=88.38% f1=88.38% tgt=84.22%) | v4p_kl=1.02637 (all=46.45% f1=74.09%) | r7_kl=0.05098 (all=89.30% tgt=86.38%)`
+  - **`ep 6` (`*BEST*`, `score=0.06288`):** `v2p_kl = 0.0488` (`-29.6%` KL; **`all=89.9%, f1=89.8%, tgt=86.7%`**), `v4p_kl = 0.1433` (`-7.2×` KL from `1.0264`, `ep 5` min `0.1384`; **`all=66.8%, f1=91.5%, tgt=66.6%`**), `r7_kl = 0.0483` (`all=89.8%, tgt=87.6%`).
+- **Multi-Epoch Screening (`Hold48` `400–447`, `20g` Mirror vs `Gen 15B` `990–999`, `4P FFA` `400–407`):**
+
+  | Checkpoint *(Pure, ZERO search)* | Val `v2p_kl` | `Hold48` vs `#2` (`400–447`) | `20g` Mirror vs `Gen 15B` | `4P FFA` vs `3× subham_v14` |
+  |---|---:|---|---|---|
+  | `Gen 15B Pure` *(anchor)* | `0.0693` | `17–0–31 (35.4%)` | — | `8–0–0 (100.0%)` |
+  | `Gen 23 ep 3` | `0.0603` | `22–0–26 (45.8%, 12/24 + 10/24)` | `18–0–2 (90.0%)` | `8–0–0 (100.0%, rank=1.00)` |
+  | `Gen 23 ep 4` | `0.0528` | `20–0–28 (41.7%, 10/24 + 10/24)` | `12–0–8 (60.0%)` | `8–0–0 (100.0%, rank=1.00)` |
+  | `Gen 23 ep 5` | `0.0502` | `15–0–33 (31.2%, 9/24 + 6/24)` | `14–0–6 (70.0%)` | `8–0–0 (100.0%, rank=1.00)` |
+  | **`Gen 23 ep 6` (`*WINNER*`)** | **`0.0488`** | **`27–0–21 (56.2%, 13/24 + 14/24)`** | **`16–0–4 (80.0%)`** | **`8–0–0 (100.0%, rank=1.00)`** |
+
+- **Solo 1-Thread Verification (`Gen 23 Pure` vs `Gen 23 + Gen 22 Search`):**
+  - **`Gen 23 Pure`:** 2P vs `#2` (`200–203`) `2–0–2 (50.0%)`, **`60.30 ms` mean / `78.70 ms` p95 / `140.17 ms` max**; 4P FFA vs `3× subham_v14` (`400–407`) **`8–0–0 (100.0%, AvgRank=1.00)`**, **`67.19 ms` mean / `88.68 ms` p95 / `170.21 ms` max**.
+  - **`Gen 23 + Gen 22 Search`:** 2P `1–0–3 (25.0%)`, `145.27 ms` mean / `235.10 ms` p95 / `285.18 ms` max; 4P FFA **`8–0–0 (100.0%, AvgRank=1.00)`**, `163.90 ms` mean / `241.05 ms` p95 / `302.94 ms` max.
+- **400-Game Unseen Lockbox Results (`Lockbox200_v2` `1000–1199` + Brand-New Untouched `Lockbox200_v3` `1200–1399` vs `#2 Hober Malloc [1800.1]`):**
+
+  | Contender | `Lockbox200_v2` (`1000–1199`) | `Lockbox200_v3` (`1200–1399`) | Block Splits (`v3: 1200/1250/1300/1350`) | Combined `400g` (`1000–1399`) | Anchored Elo |
+  |---|---|---|---|---|---|
+  | **`Gen 23 Pure` (`planet_transformer_best.pt`)** | **`87–0–113 (43.5%)`** (`1754.7`) | **`73–0–127 (36.5%)`** (`1703.9`) | **`20 / 15 / 15 / 23`** (`P0=37 P1=36`) | **`160/400 (40.0%)`** | **`1,729.7` (`+76.8`)** |
+  | `Gen 23 + Gen 22 Search` | — | `72–0–128 (36.0%)` (`1700.1`) | `20 / 14 / 15 / 23` (`P0=36 P1=36`) | — | `1,700.1` *(v3)* |
+  | `Gen 15B Pure` (`gen15b_grpo`) | `62–0–138 (31.0%)` (`1661.0`) | `58–0–142 (29.0%)` (`1644.6`) | `11 / 14 / 14 / 19` (`P0=29 P1=29`) | `120/400 (30.0%)` | `1,652.9` |
+
+- **Promotion Decision:** **`Gen 23 Pure` (`ep 6`) decisively promoted to [`checkpoints/planet_transformer_best.pt`](../checkpoints/planet_transformer_best.pt)** and archived as `checkpoints/planet_transformer_gen23_kd.pt`. Beat `Gen 15B Pure` in **all 8 of 8 consecutive 50-game unseen blocks** (`+12.5 pp` on `Lockbox200_v2`, `+7.5 pp` on `Lockbox200_v3`, `+10.0 pp` / `+76.8 Elo` over `400g`), holds `80.0%` (`16–0–4`) mirror edge over `Gen 15B`, and preserves **`8–0–0` (`100.0%`)** 4P FFA Pure. Meanwhile uncalibrated `Gen 22 Search` (`36.0%` vs `Gen 23 Pure` `36.5%`) added zero gain atop a stronger `40%` pure backbone.
