@@ -48,6 +48,7 @@ checkpoints/*
 !checkpoints/planet_transformer_gen23_kd.pt
 !checkpoints/planet_transformer_gen24_kd.pt
 !checkpoints/planet_transformer_gen25_kd.pt
+!checkpoints/planet_rollout_gen26.pt
 ckpts/
 *.pth
 *.pth.tar
@@ -77,6 +78,7 @@ ckpts/
 !checkpoints/planet_transformer_gen23_kd.pt
 !checkpoints/planet_transformer_gen24_kd.pt
 !checkpoints/planet_transformer_gen25_kd.pt
+!checkpoints/planet_rollout_gen26.pt
 *.onnx
 runs/
 wandb/
