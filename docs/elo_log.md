@@ -649,3 +649,49 @@ This log tracks calibrated **Kaggle-equivalent Elo** estimates (anchored against
   | `Gen 25 Pure` (`ep 5`, `gen25_kd`) | **`95–0–105 (47.5%)`** (`1782.7`) | `24 / 26 / 24 / 21` (`P0=41 P1=54`) | `100–0–100 (50.0%)` (`1800.1`) | `23 / 23 / 28 / 26` (`P0=52 P1=48`) | **`195/400 (48.75%)`** | **`1,791.4`** |
 
 - **Honest Promotion Decision:** **`checkpoints/planet_transformer_best.pt` stays on `Gen 24 Pure`** (`284/600 = 47.33%, 1,781.6 Elo` across `v3+v4+v5` and `103–0–97 = 51.5%` on untouched `Lockbox200_v5`), while `Gen 25 Pure (ep 5)` is archived at `checkpoints/planet_transformer_gen25_kd.pt`. Although `Gen 25 Pure` held a `14–0–6 (70.0%)` head-to-head mirror edge over `Gen 24 Pure` and reached `50.0%` on untouched `v5`, both models tied at `195/400 (48.75%)` and `Gen 25` trailed `100` vs `103` on untouched `Lockbox200_v5`, failing promotion gates. Pure `#2` Soft-KD imitation has reached **`~49–50%` (`~1,791–1,800 Elo`) teacher parity**, motivating outcome-driven RL (GRPO), a fresh `Gen 24/25`-calibrated ValueNet+search, or `Gen 24 + Gen 25` pure ensembling next.
+
+---
+
+## Generation 26 — `Gen 26 FastRollout`, `ValueNet` Overfitting Ablation & `Gen 24 + Gen 25` Pure Ensemble (`+21.1` Elo over `Gen 24 Pure`) (2026-12-01)
+
+- **Zero-Disk Dataset Reuse (`492,073` Saved `fv=2` High-Elo Boards):**
+  - Reused the existing `gen24_dagger_mmap` + `gen25_dagger_mmap` datasets (`467,302` train + `24,771` strictly game-disjoint val boards: `22,123` 2P + `2,648` 4P) with zero new simulation collection or disk growth.
+- **Wave 26A — `Gen 26 FastRollout` (`checkpoints/planet_rollout_gen26.pt`, `1.27M`, `fv=2`, `6` DirectML Epochs, `5,944.1s`):**
+  - Resumed `checkpoints/planet_rollout_gen22.pt` (`d_model=160, n_heads=4, n_layers=4, dim_ff=320, feature_version=2, arch_version=3, target_cond_launch=True`) on DirectML (`bs=64, gpu_sleep_ms=30, lr=3.0e-4 -> 1.5e-5`). Every epoch improved validation composite KL (`0.45 * g25_kl + 0.40 * g24_kl + 0.15 * v4p_kl`):
+    - `ep 0` (`Gen 22` base): `score = 0.14421` | `g25_kl = 0.0996` (`all=84.5% f1=80.1% tgt=81.7%`) | `g24_kl = 0.1017` (`all=85.0% tgt=81.8%`) | `v4p_kl = 0.3915` (`all=47.2% f1=75.6% tgt=48.8%`).
+    - **`ep 6` (`*BEST*`)**: **`score = 0.07061`** (**`-51.0%`** composite KL) | `g25_kl = 0.0662` (**`all=88.0% f1=86.5% tgt=84.9% vsign=81.1%`**) | `g24_kl = 0.0651` (**`all=88.4% f1=85.9% tgt=85.8% vsign=78.5%`**) | `v4p_kl = 0.0983` (**`-74.9%`**, `all=65.0% f1=91.0% tgt=65.1% vsign=74.3%`).
+- **Wave 26B — Dedicated `Gen 26 ValueNet` Overfitting Ablation & Value-Head Comparison (`24,771` Val Boards):**
+  - Fresh `2.50M` (`d_model=192, n_heads=6, n_layers=6, dim_ff=384, fv=2`) trained with `0.70*MSE + 0.30*SmoothL1` + weak `0.08` policy KL (`519,236` rows/ep with `2×` 4P upsampling; stopped during `ep 7` after `ep 4–6` showed clear 2P outcome overfitting while `ep 5` reached strong 4P MSE `0.40805`).
+  - Cross-model `value_only=True` comparison on `g24_val + g25_val` (`score = 0.45 * 2p_midlate + 0.30 * 2p_all + 0.25 * 4p_all`):
+
+    | Model (`fv=2`) | Params | Composite ↓ | 2P All MSE (Sign) | 2P Early (`<40t`) MSE | 2P Mid/Late (`>=40t`) MSE (Sign) | 4P MSE (1st-Place AUC) |
+    |---|---:|---:|---:|---:|---:|---:|
+    | **`gen26_rollout` (`ep 6`, Soft-KD regularized)** | **`1.27M`** | **`0.41969`** | **`0.49332` (`79.8%`)** | **`0.91208`** | **`0.33633` (`86.0%`)** | `0.48137` (`87.6%`) |
+    | `gen25_pure` | `4.67M` | `0.47392` | `0.60010` (`77.3%`) | `1.12158` | `0.40461` (`85.1%`) | `0.44728` (`89.2%`) |
+    | `gen24_pure` | `4.67M` | `0.48071` | `0.59896` (`77.7%`) | `1.12794` | `0.40066` (`85.3%`) | `0.48290` (`86.9%`) |
+    | `gen26_value_ep5` (dedicated scratch) | `2.50M` | `0.53833` | `0.69534` (`75.4%`) | `1.20034` | `0.50603` (`82.2%`) | **`0.40805` (`89.8%`)** |
+    | `gen26_value_ep3` (dedicated scratch) | `2.50M` | `0.56851` | `0.63491` (`75.0%`) | `1.08156` | `0.46748` (`82.1%`) | `0.67069` (**`91.5%`**) |
+
+- **Wave 26C — CPU Screening (`Hold48` `400–447` vs `#2` + `4P FFA` `400–407` vs `3× subham_v14`) & Solo 1T Verification:**
+
+  | Contender | `Hold48` vs `#2` (`400–447`) | `4P FFA` (`400–407`) | Solo 1T 2P Mean / p95 | Solo 1T 4P Mean / p95 |
+  |---|---|---|---|---|
+  | **`ens_24_25_5050` (`Gen 24 + Gen 25`, decoupled logit)** | **`25–0–23 (52.1%, 11/24 + 14/24)`** | **`8–0–0 (100.0%, rank=1.00)`** | **`109.06 / 145.01 ms`** (`3–0–1`) | **`119.50 / 171.26 ms`** (`8–0–0`) |
+  | `g25_s_r26v_h16_m08` (`Gen 25` + `r26` val/rollout, `H=16, m=0.08`) | `24–0–24 (50.0%, 11/24 + 13/24)` | `8–0–0 (100.0%, rank=1.00)` | `146.62 / 224.55 ms` (`3–0–1`) | `148.95 / 228.02 ms` (`8–0–0`) |
+  | `g24_s_selfv_h16_m08` (`Gen 24` + own val + `r26` rollout, `H=16, m=0.08`) | `24–0–24 (50.0%, 13/24 + 11/24)` | `8–0–0 (100.0%, rank=1.00)` | `167.73 / 265.53 ms` (`3–0–1`) | `182.96 / 255.13 ms` (`8–0–0`) |
+  | `g24_s_v26_h16_m08` (`Gen 24` + `v26_ep5` val + `r26` rollout) | `24–0–24 (50.0%, 10/24 + 14/24)` | `8–0–0 (100.0%, rank=1.00)` | — | — |
+  | `g24_s_r26v_h16_m08` (`Gen 24` + `r26` val/rollout, `H=16, m=0.08`) | `23–0–25 (47.9%, 10/24 + 13/24)` | `8–0–0 (100.0%, rank=1.00)` | — | — |
+  | `g24_s_r26v_h14_m10` (`Gen 24` + `r26` val/rollout, `H=14, m=0.10`) | `23–0–25 (47.9%, 11/24 + 12/24)` | `8–0–0 (100.0%, rank=1.00)` | — | — |
+
+- **400-Game Unseen Lockbox Results (`Lockbox200_v5` `1600–1799` + Brand-New Untouched `Lockbox200_v6` `1800–1999` vs `#2 Hober Malloc [1800.1]`):**
+
+  | Contender | `Lockbox200_v5` (`1600–1799`) | Block Splits (`v5`) | `Lockbox200_v6` (`1800–1999`) | Block Splits (`v6`) | Combined `400g` (`1600–1999`) | Anchored Elo |
+  |---|---|---|---|---|---|---|
+  | **`ens_24_25_5050` (`Gen 24 + Gen 25` 50/50)** | `100–0–100 (50.0%)` (`1800.1`) | `20 / 27 / 28 / 25` (`P0=47 P1=53`) | **`84–0–116 (42.0%)`** (`1744.0`) | **`26 / 19 / 16 / 23`** (`P0=41 P1=43`) | **`184/400 (46.00%)`** | **`1,772.2` (`+21.1`)** |
+  | `Gen 24 Pure` (`planet_transformer_best.pt`) | **`103–0–97 (51.5%)`** (`1810.5`) | `18 / 29 / 28 / 28` (`P0=53 P1=50`) | `69–0–131 (34.5%)` (`1688.7`) | `22 / 18 / 14 / 15` (`P0=30 P1=39`) | `172/400 (43.00%)` | `1,751.1` |
+  | `g24_s_selfv_h16_m08` (`OrbitSearchAgent`) | `101–0–99 (50.5%)` (`1803.6`) | `18 / 29 / 28 / 26` (`P0=51 P1=50`) | `69–0–131 (34.5%)` (`1688.7`) | `22 / 18 / 14 / 15` (`P0=29 P1=40`) | `170/400 (42.50%)` | `1,747.6` |
+  | `g25_s_r26v_h16_m08` (`v5` only) | `99–0–101 (49.5%)` (`1796.6`) | `24 / 23 / 29 / 23` (`P0=55 P1=44`) | — | — | — | — |
+
+- **Key Takeaway & Promotion Decision:**
+  - **`checkpoints/planet_rollout_gen26.pt` (`1.27M`, `fv=2`) archived** (cutting composite KL by `51.0%` and 2P value MSE by `16–19%` vs `Gen 24/25`); the overfit scratch `gen26_value_best.pt` was not archived, and `checkpoints/planet_transformer_best.pt` stays on **`Gen 24 Pure`** as the top single checkpoint (`Gen 25 Pure` at `checkpoints/planet_transformer_gen25_kd.pt`).
+  - **2-model `Gen 24 + Gen 25` decoupled-logit pure ensembling (`ens_24_25_5050`) is the clear Wave 26 winner**: it beat single-checkpoint `Gen 24 Pure` across **all 4** 50-game blocks on the much harder `Lockbox200_v6` slice (**`84` vs `69`, `+7.5 pp / +55.3 Elo`**) and by **`+3.00 pp / +21.1 Elo` over `400g`**, while running cleanly at `109–120 ms` mean (`145–171 ms` p95) in 1T inference with **`8–0–0` (`100.0%`)** 4P FFA. By contrast, `H=16` single-root lookahead search (`170/400`) brought no gain over pure `Gen 24` (`172/400`) at `~3×` the latency.
