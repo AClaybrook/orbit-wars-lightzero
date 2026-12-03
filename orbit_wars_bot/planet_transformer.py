@@ -2419,6 +2419,7 @@ def create_ensemble_planet_transformer_agent(
     use_rot_tta: bool = True,
     use_d4_tta: bool = False,
     force_all_in: bool = False,
+    decoupled_logit: bool = False,
 ):
     """Factory returning a multi-checkpoint ensemble ``PlanetTimelineTransformer`` Kaggle agent."""
     agent_obj = EnsemblePlanetTransformerAgent(
@@ -2428,6 +2429,7 @@ def create_ensemble_planet_transformer_agent(
         use_rot_tta=use_rot_tta,
         use_d4_tta=use_d4_tta,
         force_all_in=force_all_in,
+        decoupled_logit=decoupled_logit,
     )
 
     def _kaggle_agent(obs: Any, config: Any = None) -> List[List[float]]:
