@@ -128,3 +128,105 @@ def test_eval_lockbox_2p_ckpt_and_decoupled_ensemble_smoke(tmp_path):
     assert data["games"] == 2
     assert data["wins"] + data["draws"] + data["losses"] == 2
     assert data["latency_ms"]["mean"] > 0.0
+
+
+def test_rl_finetune_passes_hober_eval_seed_base_everywhere():
+    src = (REPO_ROOT / "scripts" / "rl_finetune_transformer.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    eval_calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "_eval_vs_anchors_parallel"
+    ]
+    assert len(eval_calls) == 2
+    for call in eval_calls:
+        kw_names = {kw.arg for kw in call.keywords}
+        assert "hober_eval_seed_base" in kw_names, "Missing hober_eval_seed_base on _eval_vs_anchors_parallel call"
+
+
+def test_wave27_dials_and_keep_init_on_no_improve(tmp_path, monkeypatch):
+    dials_path = REPO_ROOT / "configs" / "colab_wave27_dials.json"
+    dials = json.loads(dials_path.read_text(encoding="utf-8"))
+    assert dials["launch_threshold"] == 0.53
+    assert dials["temperature"] <= 0.30
+    assert dials["target_temperature"] <= 0.20
+    assert dials["target_kl_weight"] >= 2.0
+    assert dials["patience"] >= 1
+
+    import rl_finetune_transformer as rft
+
+    cfg = {
+        "d_model": 32,
+        "n_heads": 2,
+        "n_layers": 1,
+        "dim_ff": 64,
+        "feature_version": 2,
+        "arch_version": 3,
+        "target_cond_launch": True,
+        "tl_channels": 16,
+        "tl_blocks": 1,
+        "tl_kernel": 3,
+    }
+    m0 = PlanetTimelineTransformer(**cfg)
+    init_p = tmp_path / "init.pt"
+    out_p = tmp_path / "out.pt"
+    torch.save({"model_config": m0.config, "model_state_dict": m0.state_dict()}, init_p)
+
+    scores = iter([0.90, 0.40])
+    seen_seed_bases = []
+
+    def _fake_eval(**kwargs):
+        seen_seed_bases.append(kwargs.get("hober_eval_seed_base"))
+        s = next(scores)
+        return {
+            "per_tag_2p": {"hober": s},
+            "avg_2p": s,
+            "eval_4p_wr": 1.0,
+            "eval_4p_rank": 1.0,
+            "eval_score": s,
+            "total_games": 4,
+        }
+
+    monkeypatch.setattr(rft, "_eval_vs_anchors_parallel", _fake_eval)
+
+    rc = rft.main(
+        [
+            "--init",
+            str(init_p),
+            "--out",
+            str(out_p),
+            "--iterations",
+            "1",
+            "--episodes-per-iter",
+            "2",
+            "--workers",
+            "1",
+            "--device",
+            "cpu",
+            "--ppo-epochs",
+            "1",
+            "--batch-size",
+            "8",
+            "--lr",
+            "1e-3",
+            "--two-player-only",
+            "--no-weak-opps",
+            "--eval-every",
+            "1",
+            "--eval-pairs",
+            "1",
+            "--hober-eval-seed-base",
+            "25000",
+            "--keep-init-on-no-improve",
+            "--max-steps",
+            "15",
+        ]
+    )
+    assert rc == 0
+    assert seen_seed_bases == [25000, 25000]
+    saved = torch.load(out_p, map_location="cpu", weights_only=False)
+    assert saved["promoted"] is False
+    for k, v in m0.state_dict().items():
+        assert torch.equal(saved["model_state_dict"][k], v)

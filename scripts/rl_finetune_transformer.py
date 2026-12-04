@@ -1964,6 +1964,12 @@ def _tag_for_ckpt(path: Path) -> str:
     return stem[:14] if stem else path.stem
 
 
+def _atomic_torch_save(payload: Any, path: Path) -> None:
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Self-Play League PPO + Delayed Teacher KL for PlanetTimelineTransformer.")
     parser.add_argument("--init", required=True, help="Starting checkpoint path.")
@@ -2006,6 +2012,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hober-eval-pairs", type=int, default=0, help="Paired-seed games vs exact TTA=1 #2 Hober Malloc in each eval gate.")
     parser.add_argument("--hober-eval-seed-base", type=int, default=500, help="Starting map seed for in-loop #2 Hober eval gate (use non-lockbox seeds, e.g. 25000).")
     parser.add_argument("--amp-bf16", action="store_true", help="Enable CUDA bfloat16 autocast on Transformer forward passes (Blackwell/Ampere/Ada speedup).")
+    parser.add_argument("--keep-init-on-no-improve", action="store_true", help="Write --init weights to --out if no iteration beats Baseline EVAL (prevents silent ungated regression promotion).")
+    parser.add_argument("--patience", type=int, default=0, help="Early-stop after N consecutive eval gates without a new *BEST* (0=off).")
     parser.add_argument("--value-warmup-iters", type=int, default=0, help="Warm up only val_attn/val_head for first N iters (eliminates value-head trunk shock).")
     parser.add_argument("--freeze-value-head", action="store_true", help="Freeze val_attn/val_head parameters and skip value loss during PPO/GRPO updates.")
     parser.add_argument("--eval-every", type=int, default=2, help="Run deterministic anchor eval every N iters.")
@@ -2141,6 +2149,8 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.time()
     best_eval_score = -1.0
+    ever_saved_best = False
+    no_improve_evals = 0
     rolling_snaps: List[Tuple[str, str, PlanetTimelineTransformer]] = []
     tmp_dir_ctx = None
     pool_exec: Optional[ProcessPoolExecutor] = None
@@ -2516,6 +2526,7 @@ def main(argv: list[str] | None = None) -> int:
 
             eval_str = ""
             save_best = False
+            stop_patience = False
             if it % args.eval_every == 0 or it == args.iterations:
                 pol_ev = _save_cur_policy(10000 + it)
                 ev = _eval_vs_anchors_parallel(
@@ -2531,6 +2542,7 @@ def main(argv: list[str] | None = None) -> int:
                     force_all_in=args.force_all_in,
                     launch_threshold=args.launch_threshold,
                     hober_eval_pairs=args.hober_eval_pairs,
+                    hober_eval_seed_base=args.hober_eval_seed_base,
                     decoupled_logit_tta=args.decoupled_logit_tta,
                 )
                 tag_str = " ".join(f"{t}={100*v:.1f}%" for t, v in ev["per_tag_2p"].items())
@@ -2544,7 +2556,14 @@ def main(argv: list[str] | None = None) -> int:
                 if ev["eval_score"] >= best_eval_score:
                     best_eval_score = ev["eval_score"]
                     save_best = True
+                    ever_saved_best = True
+                    no_improve_evals = 0
                     eval_str += " *BEST*"
+                else:
+                    no_improve_evals += 1
+                    if args.patience > 0 and no_improve_evals >= args.patience:
+                        stop_patience = True
+                        eval_str += f" [EARLY-STOP patience={args.patience}]"
 
             if use_paired and grpo_k > 1:
                 pair_str = f" (mix={mixed_groups}/{total_groups})"
@@ -2579,21 +2598,40 @@ def main(argv: list[str] | None = None) -> int:
                 "rl_kl": upd["kl"],
                 "rl_anchor_kl": upd["anchor_kl"],
                 "best_eval_score": best_eval_score,
+                "promoted": bool(save_best),
             }
-            torch.save(payload, latest_path)
+            _atomic_torch_save(payload, latest_path)
             if save_best:
-                torch.save(payload, out_path)
+                _atomic_torch_save(payload, out_path)
             if args.save_every > 0 and it % args.save_every == 0:
                 snap_out = out_path.with_name(f"{out_path.stem}_it{it}{out_path.suffix}")
-                torch.save(payload, snap_out)
+                _atomic_torch_save(payload, snap_out)
+            if stop_patience:
+                break
     finally:
         if pool_exec is not None:
             pool_exec.shutdown(wait=True)
         if tmp_dir_ctx is not None:
             tmp_dir_ctx.cleanup()
 
-    if not out_path.is_file() and latest_path.is_file():
-        torch.save(torch.load(latest_path, map_location="cpu", weights_only=False), out_path)
+    if not ever_saved_best:
+        if args.keep_init_on_no_improve:
+            init_payload = {
+                "model_config": ckpt.get("model_config", cfg),
+                "model_state_dict": ckpt["model_state_dict"],
+                "rl_iteration": 0,
+                "best_eval_score": best_eval_score,
+                "promoted": False,
+            }
+            _atomic_torch_save(init_payload, out_path)
+            print(
+                f"[RL-League-PPO] No iteration beat Baseline EVAL ({100.0 * best_eval_score:.1f}%); "
+                f"kept --init weights -> {out_path}",
+                flush=True,
+            )
+            return 0
+        if not out_path.is_file() and latest_path.is_file():
+            _atomic_torch_save(torch.load(latest_path, map_location="cpu", weights_only=False), out_path)
 
     print(f"[RL-League-PPO] Saved best -> {out_path} ({out_path.stat().st_size/1024:.1f} KB)", flush=True)
     return 0

@@ -83,9 +83,13 @@ def _get_worker_hober():
 def _get_worker_subham():
     global _WORKER_SUBHAM
     if _WORKER_SUBHAM is None:
-        from evaluate import resolve_agent
+        import contextlib
+        import io
 
-        _WORKER_SUBHAM = resolve_agent("subham_v14")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            from evaluate import resolve_agent
+
+            _WORKER_SUBHAM = resolve_agent("subham_v14")
     return _WORKER_SUBHAM
 
 
@@ -96,13 +100,14 @@ def _build_pt_agent(
     launch_threshold: float,
     force_all_in: bool,
     decoupled_logit: bool,
+    use_d4_tta: bool = True,
 ):
     if len(ckpts) == 1:
         return PlanetTransformerAgent(
             checkpoint_path=ckpts[0],
             launch_threshold=launch_threshold,
-            use_rot_tta=True,
-            use_d4_tta=False,
+            use_rot_tta=not use_d4_tta,
+            use_d4_tta=use_d4_tta,
             force_all_in=force_all_in,
             decoupled_logit_tta=decoupled_logit,
             device="cpu",
@@ -111,8 +116,8 @@ def _build_pt_agent(
         checkpoint_paths=ckpts,
         weights=weights,
         launch_threshold=launch_threshold,
-        use_rot_tta=True,
-        use_d4_tta=False,
+        use_rot_tta=not use_d4_tta,
+        use_d4_tta=use_d4_tta,
         force_all_in=force_all_in,
         decoupled_logit=decoupled_logit,
         device="cpu",
@@ -125,8 +130,9 @@ def _get_candidate_agent(
     launch_threshold: float,
     force_all_in: bool,
     decoupled_logit: bool,
+    use_d4_tta: bool = True,
 ):
-    key = (ckpts, weights, launch_threshold, force_all_in, decoupled_logit)
+    key = (ckpts, weights, launch_threshold, force_all_in, decoupled_logit, use_d4_tta)
     ag = _WORKER_CAND_CACHE.get(key)
     if ag is None:
         ag = _build_pt_agent(
@@ -135,6 +141,7 @@ def _get_candidate_agent(
             launch_threshold=launch_threshold,
             force_all_in=force_all_in,
             decoupled_logit=decoupled_logit,
+            use_d4_tta=use_d4_tta,
         )
         _WORKER_CAND_CACHE[key] = ag
     return ag
@@ -145,8 +152,9 @@ def _get_opponent_ckpt_agent(
     launch_threshold: float,
     force_all_in: bool,
     decoupled_logit: bool,
+    use_d4_tta: bool = True,
 ):
-    key = (ckpts, launch_threshold, force_all_in, decoupled_logit)
+    key = (ckpts, launch_threshold, force_all_in, decoupled_logit, use_d4_tta)
     ag = _WORKER_OPP_CACHE.get(key)
     if ag is None:
         ag = _build_pt_agent(
@@ -155,6 +163,7 @@ def _get_opponent_ckpt_agent(
             launch_threshold=launch_threshold,
             force_all_in=force_all_in,
             decoupled_logit=decoupled_logit,
+            use_d4_tta=use_d4_tta,
         )
         _WORKER_OPP_CACHE[key] = ag
     return ag
@@ -212,16 +221,17 @@ def _run_one_game(task: Tuple[Any, ...]) -> Dict[str, Any]:
         launch_threshold,
         force_all_in,
         decoupled_logit,
+        use_d4_tta,
         max_steps,
         hober_tta,
     ) = task
 
     num_players = 4 if mode == "4p_subham" else 2
-    cand = _get_candidate_agent(ckpts, weights, launch_threshold, force_all_in, decoupled_logit)
+    cand = _get_candidate_agent(ckpts, weights, launch_threshold, force_all_in, decoupled_logit, use_d4_tta)
     hober = _get_worker_hober() if mode == "2p_hober" else None
     subham = _get_worker_subham() if mode == "4p_subham" else None
     opp_pt = (
-        _get_opponent_ckpt_agent(opp_ckpts, launch_threshold, force_all_in, decoupled_logit)
+        _get_opponent_ckpt_agent(opp_ckpts, launch_threshold, force_all_in, decoupled_logit, use_d4_tta)
         if mode == "2p_ckpt"
         else None
     )
@@ -399,7 +409,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--games", type=int, default=200)
     parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 2))
-    parser.add_argument("--launch-threshold", type=float, default=0.50)
+    parser.add_argument("--launch-threshold", type=float, default=0.53)
+    parser.add_argument("--rot-tta-only", action="store_true", help="Use 4x rotational TTA instead of standard 8x D4 TTA (faster screening).")
     parser.add_argument("--no-all-in", action="store_true", help="Disable force_all_in (auto-disabled for 4p_subham).")
     parser.add_argument("--no-decoupled-logit", action="store_true", help="Use prob-space averaging instead of decoupled-logit.")
     parser.add_argument("--no-hober-tta", action="store_true", help="Disable 4x TTA on Hober (not recommended for Lockbox).")
@@ -422,6 +433,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     num_players = 4 if args.mode == "4p_subham" else 2
     force_all_in = (not args.no_all_in) and (args.mode != "4p_subham")
     decoupled_logit = not args.no_decoupled_logit
+    use_d4_tta = not args.rot_tta_only
     hober_tta = not args.no_hober_tta
 
     tasks = [
@@ -436,6 +448,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             args.launch_threshold,
             force_all_in,
             decoupled_logit,
+            use_d4_tta,
             args.max_steps,
             hober_tta,
         )
