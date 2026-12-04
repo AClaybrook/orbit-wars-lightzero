@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "pause_after_round": false,
+  "max_hours": 6.0,
+  "run_grpo_rounds_g4": 4,
+  "run_grpo_rounds_l4": 3,
+  "iters_per_round_g4": 10,
+  "iters_per_round_l4": 6,
+  "base_lr": 2e-05,
+  "temperature": 0.7,
+  "kl_coef": 0.045,
+  "anchor_kl_coef": 0.025,
+  "hober_share": 0.65,
+  "run_round_4p_gate": true,
+  "run_final_lockbox": true
+}
