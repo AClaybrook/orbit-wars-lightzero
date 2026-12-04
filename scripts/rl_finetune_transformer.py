@@ -1458,7 +1458,7 @@ def _eval_vs_anchors_parallel(
             wr4_list.append(won)
             rk4_list.append(rk)
 
-    per_tag_wr = {tag: (float(np.mean(vals)) if vals else 0.0) for tag, vals in per_tag_2p.items()}
+    per_tag_wr = {tag: float(np.mean(vals)) for tag, vals in per_tag_2p.items() if vals}
     anchor_only = [v for k, v in per_tag_wr.items() if k != "hober"]
     avg_anchors = float(np.mean(anchor_only)) if anchor_only else 0.0
     if want_hober and "hober" in per_tag_wr:
@@ -1569,6 +1569,7 @@ def ppo_update(
     temperature: float = 0.75,
     target_temperature: float = 0.30,
     launch_threshold: float = 0.50,
+    amp_bf16: bool = False,
 ) -> Dict[str, float]:
     """Perform clipped per-planet PPO + Dual-KL + Aux world-model updates (or value-head warmup)."""
     n = len(rollout["returns"])
@@ -1644,6 +1645,7 @@ def ppo_update(
 
     train_dev = device if device is not None else next(policy.parameters()).device
     is_dml_dev = bool(use_dml or (train_dev.type == "privateuseone"))
+    use_bf16 = bool(amp_bf16 and train_dev.type == "cuda" and torch.cuda.is_bf16_supported())
     has_aux_data = ("aux_owner" in rollout) and ("aux_ships" in rollout) and ("aux_valid" in rollout)
     want_aux = bool((not value_only) and aux_coef > 0.0 and getattr(policy, "aux_future_head", None) is not None and has_aux_data)
 
@@ -1704,14 +1706,16 @@ def ppo_update(
                 hold_c = torch.ones((len(idx_c), cn, 1), dtype=torch.bool, device=train_dev)
                 mask_c = torch.cat([hold_c, le_c], dim=-1)
 
-                r_log, _, _ = anchor(pf_c, tf_c, ef_c, pm_ct, legal_edges=le_c, compute_frac=False)
-                r_lp = F.log_softmax(r_log.masked_fill(~mask_c, -1e9), dim=-1)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    r_log, _, _ = anchor(pf_c, tf_c, ef_c, pm_ct, legal_edges=le_c, compute_frac=False)
+                r_lp = F.log_softmax(r_log.float().masked_fill(~mask_c, -1e9), dim=-1)
                 idx_t = torch.from_numpy(idx_c)
                 ref_logp_cache[idx_t, :cn, : cn + 1] = r_lp.clamp(-30.0, 0.0).to(torch.float16).cpu()
 
                 if fixed_logp_cache is not None and fixed_anchor is not None:
-                    f_log, _, _ = fixed_anchor(pf_c, tf_c, ef_c, pm_ct, legal_edges=le_c, compute_frac=False)
-                    f_lp = F.log_softmax(f_log.masked_fill(~mask_c, -1e9), dim=-1)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        f_log, _, _ = fixed_anchor(pf_c, tf_c, ef_c, pm_ct, legal_edges=le_c, compute_frac=False)
+                    f_lp = F.log_softmax(f_log.float().masked_fill(~mask_c, -1e9), dim=-1)
                     fixed_logp_cache[idx_t, :cn, : cn + 1] = f_lp.clamp(-30.0, 0.0).to(torch.float16).cpu()
 
     try:
@@ -1749,8 +1753,9 @@ def ppo_update(
                 ret_t = torch.from_numpy(rollout["returns"][idx]).to(train_dev)
 
                 if value_only:
-                    _, _, val = policy(pf, tf, ef, pm, legal_edges=le, compute_frac=False, value_only=True)
-                    v_loss = F.mse_loss(val, ret_t)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                        _, _, val = policy(pf, tf, ef, pm, legal_edges=le, compute_frac=False, value_only=True)
+                    v_loss = F.mse_loss(val.float(), ret_t)
                     optimizer.zero_grad(set_to_none=True)
                     v_loss.backward()
                     nn.utils.clip_grad_norm_(
@@ -1780,15 +1785,20 @@ def ppo_update(
                 aux_v = torch.from_numpy(aux_v_np).to(train_dev) if aux_v_np is not None else None
 
                 eff_detach_value = bool(detach_value or freeze_value_head)
-                if want_aux:
-                    logits, _, val, aux_pred = policy(
-                        pf, tf, ef, pm, return_aux=True, legal_edges=le, compute_frac=False, detach_value=eff_detach_value
-                    )
-                else:
-                    logits, _, val = policy(
-                        pf, tf, ef, pm, legal_edges=le, compute_frac=False, detach_value=eff_detach_value
-                    )
-                    aux_pred = None
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                    if want_aux:
+                        logits, _, val, aux_pred = policy(
+                            pf, tf, ef, pm, return_aux=True, legal_edges=le, compute_frac=False, detach_value=eff_detach_value
+                        )
+                    else:
+                        logits, _, val = policy(
+                            pf, tf, ef, pm, legal_edges=le, compute_frac=False, detach_value=eff_detach_value
+                        )
+                        aux_pred = None
+                logits = logits.float()
+                val = val.float()
+                if aux_pred is not None:
+                    aux_pred = aux_pred.float()
 
                 B, N, _ = logits.shape
                 hold_ok = torch.ones((B, N, 1), dtype=torch.bool, device=train_dev)
@@ -1803,14 +1813,15 @@ def ppo_update(
                         else None
                     )
                 else:
-                    with torch.no_grad():
+                    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                         ref_logits, _, _ = anchor(pf, tf, ef, pm, legal_edges=le, compute_frac=False)
-                        ref_logp_all = F.log_softmax(ref_logits.masked_fill(~act_mask, -1e9), dim=-1)
-                        if want_fixed and fixed_anchor is not None:
+                    ref_logp_all = F.log_softmax(ref_logits.float().masked_fill(~act_mask, -1e9), dim=-1)
+                    if want_fixed and fixed_anchor is not None:
+                        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                             fixed_logits, _, _ = fixed_anchor(pf, tf, ef, pm, legal_edges=le, compute_frac=False)
-                            fixed_logp_all = F.log_softmax(fixed_logits.masked_fill(~act_mask, -1e9), dim=-1)
-                        else:
-                            fixed_logp_all = None
+                        fixed_logp_all = F.log_softmax(fixed_logits.float().masked_fill(~act_mask, -1e9), dim=-1)
+                    else:
+                        fixed_logp_all = None
 
                 if has_valid:
                     valid_f = (om & le.any(dim=-1)).float()
@@ -1953,6 +1964,12 @@ def _tag_for_ckpt(path: Path) -> str:
     return stem[:14] if stem else path.stem
 
 
+def _atomic_torch_save(payload: Any, path: Path) -> None:
+    tmp_path = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Self-Play League PPO + Delayed Teacher KL for PlanetTimelineTransformer.")
     parser.add_argument("--init", required=True, help="Starting checkpoint path.")
@@ -1993,6 +2010,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hober-tta", action="store_true", help="Use 4x rotation TTA for live #2 Hober sparring (100% parity; off=fast 96.7%).")
     parser.add_argument("--hober-temperature", type=float, default=0.0, help="Sampling temperature for live #2 Hober sparring (0=deterministic t=0.53).")
     parser.add_argument("--hober-eval-pairs", type=int, default=0, help="Paired-seed games vs exact TTA=1 #2 Hober Malloc in each eval gate.")
+    parser.add_argument("--hober-eval-seed-base", type=int, default=500, help="Starting map seed for in-loop #2 Hober eval gate (use non-lockbox seeds, e.g. 25000).")
+    parser.add_argument("--amp-bf16", action="store_true", help="Enable CUDA bfloat16 autocast on Transformer forward passes (Blackwell/Ampere/Ada speedup).")
+    parser.add_argument("--keep-init-on-no-improve", action="store_true", help="Write --init weights to --out if no iteration beats Baseline EVAL (prevents silent ungated regression promotion).")
+    parser.add_argument("--patience", type=int, default=0, help="Early-stop after N consecutive eval gates without a new *BEST* (0=off).")
     parser.add_argument("--value-warmup-iters", type=int, default=0, help="Warm up only val_attn/val_head for first N iters (eliminates value-head trunk shock).")
     parser.add_argument("--freeze-value-head", action="store_true", help="Freeze val_attn/val_head parameters and skip value loss during PPO/GRPO updates.")
     parser.add_argument("--eval-every", type=int, default=2, help="Run deterministic anchor eval every N iters.")
@@ -2014,6 +2035,10 @@ def main(argv: list[str] | None = None) -> int:
     np.random.seed(args.seed)
     random.seed(args.seed)
     train_dev, use_dml = resolve_train_device(args.device)
+    if train_dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
 
     init_path = Path(args.init)
     ckpt = torch.load(init_path, map_location="cpu", weights_only=False)
@@ -2124,6 +2149,8 @@ def main(argv: list[str] | None = None) -> int:
 
     t0 = time.time()
     best_eval_score = -1.0
+    ever_saved_best = False
+    no_improve_evals = 0
     rolling_snaps: List[Tuple[str, str, PlanetTimelineTransformer]] = []
     tmp_dir_ctx = None
     pool_exec: Optional[ProcessPoolExecutor] = None
@@ -2360,6 +2387,7 @@ def main(argv: list[str] | None = None) -> int:
             force_all_in=args.force_all_in,
             launch_threshold=args.launch_threshold,
             hober_eval_pairs=args.hober_eval_pairs,
+            hober_eval_seed_base=args.hober_eval_seed_base,
             decoupled_logit_tta=args.decoupled_logit_tta,
         )
         best_eval_score = ev0["eval_score"]
@@ -2465,6 +2493,7 @@ def main(argv: list[str] | None = None) -> int:
                 temperature=args.temperature,
                 target_temperature=args.target_temperature,
                 launch_threshold=args.launch_threshold,
+                amp_bf16=args.amp_bf16,
             )
             if not is_val_warmup:
                 sched.step()
@@ -2497,6 +2526,7 @@ def main(argv: list[str] | None = None) -> int:
 
             eval_str = ""
             save_best = False
+            stop_patience = False
             if it % args.eval_every == 0 or it == args.iterations:
                 pol_ev = _save_cur_policy(10000 + it)
                 ev = _eval_vs_anchors_parallel(
@@ -2512,6 +2542,7 @@ def main(argv: list[str] | None = None) -> int:
                     force_all_in=args.force_all_in,
                     launch_threshold=args.launch_threshold,
                     hober_eval_pairs=args.hober_eval_pairs,
+                    hober_eval_seed_base=args.hober_eval_seed_base,
                     decoupled_logit_tta=args.decoupled_logit_tta,
                 )
                 tag_str = " ".join(f"{t}={100*v:.1f}%" for t, v in ev["per_tag_2p"].items())
@@ -2525,7 +2556,14 @@ def main(argv: list[str] | None = None) -> int:
                 if ev["eval_score"] >= best_eval_score:
                     best_eval_score = ev["eval_score"]
                     save_best = True
+                    ever_saved_best = True
+                    no_improve_evals = 0
                     eval_str += " *BEST*"
+                else:
+                    no_improve_evals += 1
+                    if args.patience > 0 and no_improve_evals >= args.patience:
+                        stop_patience = True
+                        eval_str += f" [EARLY-STOP patience={args.patience}]"
 
             if use_paired and grpo_k > 1:
                 pair_str = f" (mix={mixed_groups}/{total_groups})"
@@ -2560,21 +2598,40 @@ def main(argv: list[str] | None = None) -> int:
                 "rl_kl": upd["kl"],
                 "rl_anchor_kl": upd["anchor_kl"],
                 "best_eval_score": best_eval_score,
+                "promoted": bool(save_best),
             }
-            torch.save(payload, latest_path)
+            _atomic_torch_save(payload, latest_path)
             if save_best:
-                torch.save(payload, out_path)
+                _atomic_torch_save(payload, out_path)
             if args.save_every > 0 and it % args.save_every == 0:
                 snap_out = out_path.with_name(f"{out_path.stem}_it{it}{out_path.suffix}")
-                torch.save(payload, snap_out)
+                _atomic_torch_save(payload, snap_out)
+            if stop_patience:
+                break
     finally:
         if pool_exec is not None:
             pool_exec.shutdown(wait=True)
         if tmp_dir_ctx is not None:
             tmp_dir_ctx.cleanup()
 
-    if not out_path.is_file() and latest_path.is_file():
-        torch.save(torch.load(latest_path, map_location="cpu", weights_only=False), out_path)
+    if not ever_saved_best:
+        if args.keep_init_on_no_improve:
+            init_payload = {
+                "model_config": ckpt.get("model_config", cfg),
+                "model_state_dict": ckpt["model_state_dict"],
+                "rl_iteration": 0,
+                "best_eval_score": best_eval_score,
+                "promoted": False,
+            }
+            _atomic_torch_save(init_payload, out_path)
+            print(
+                f"[RL-League-PPO] No iteration beat Baseline EVAL ({100.0 * best_eval_score:.1f}%); "
+                f"kept --init weights -> {out_path}",
+                flush=True,
+            )
+            return 0
+        if not out_path.is_file() and latest_path.is_file():
+            _atomic_torch_save(torch.load(latest_path, map_location="cpu", weights_only=False), out_path)
 
     print(f"[RL-League-PPO] Saved best -> {out_path} ({out_path.stat().st_size/1024:.1f} KB)", flush=True)
     return 0
