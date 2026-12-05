@@ -294,31 +294,31 @@ def test_grpo_v3_credit_assignment_episode_balance_prefix_mask_and_value_focus()
     import rl_finetune_transformer as rft
 
     # Construct 2 episodes in the same counterfactual group:
-    # - Episode 101 (WIN, +1): 5 ticks (ticks 0..4), 10 owned planets each (50 decisions)
-    # - Episode 102 (LOSS, -1): 3 ticks (ticks 0..2), 4 owned planets each (12 decisions)
-    # Ticks 0 & 1 have IDENTICAL action_cls across both episodes; they diverge at tick 2.
+    # - Episode 101 (WIN, +1): 5 ticks (ticks 0, 1, 20, 40, 80), 10 owned planets each
+    # - Episode 102 (LOSS, -1): 3 ticks (ticks 0, 1, 20), 4 owned planets each
+    # Ticks 0 & 1 have IDENTICAL action_cls across both episodes; they diverge at tick 20.
     n = 8
     max_p = 12
     act = np.zeros((n, max_p), dtype=np.int64)
     act[0, 0] = 2  # ep101 t=0 (same)
     act[1, 1] = 3  # ep101 t=1 (same)
-    act[2, 2] = 4  # ep101 t=2 (diverges!)
-    act[3, 2] = 5  # ep101 t=3
-    act[4, 2] = 6  # ep101 t=4
+    act[2, 2] = 4  # ep101 t=20 (diverges, t < 35 -> value_focus gated off)
+    act[3, 2] = 5  # ep101 t=40 (t >= 35, V=0.10 contested)
+    act[4, 2] = 6  # ep101 t=80 (t >= 35, V=0.96 garbage time)
 
     act[5, 0] = 2  # ep102 t=0 (same)
     act[6, 1] = 3  # ep102 t=1 (same)
-    act[7, 2] = 0  # ep102 t=2 (diverges!)
+    act[7, 2] = 0  # ep102 t=20 (diverges!)
 
     rollout = {
         "returns": np.zeros((n,), dtype=np.float32),
         "group_id": np.full((n,), 7, dtype=np.int64),
         "term_rew": np.array([1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0], dtype=np.float32),
         "ep_id": np.array([101, 101, 101, 101, 101, 102, 102, 102], dtype=np.int64),
-        "step_ticks": np.array([0, 1, 2, 3, 4, 0, 1, 2], dtype=np.int32),
+        "step_ticks": np.array([0, 1, 20, 40, 80, 0, 1, 20], dtype=np.int32),
         "action_cls": act,
-        # Contested at tick 2 (V=0.05), already decided at tick 4 (V=0.96)
-        "ref_vals": np.array([0.0, 0.0, 0.05, 0.40, 0.96, 0.0, 0.0, -0.05], dtype=np.float32),
+        # Even if V=0.95 at early t=20, t<35 gating keeps w_val=1.0; at t=80 (|V|=0.96), w_val drops
+        "ref_vals": np.array([0.0, 0.0, 0.95, 0.10, 0.96, 0.0, 0.0, -0.05], dtype=np.float32),
     }
     valid_cnts = np.array([10, 10, 10, 10, 10, 4, 4, 4], dtype=np.float64)
 
@@ -327,36 +327,111 @@ def test_grpo_v3_credit_assignment_episode_balance_prefix_mask_and_value_focus()
         valid_cnts,
         grpo_episode_balance=True,
         grpo_mask_common_prefix=True,
-        value_focus_alpha=0.75,
-        midgame_adv_weight=1.0,
+        value_focus_alpha=0.85,
+        midgame_adv_weight=1.4,
     )
     # Common prefix ticks 0 & 1 must be zeroed in BOTH episodes
     assert adv[0] == 0.0 and adv[1] == 0.0
     assert adv[5] == 0.0 and adv[6] == 0.0
-    # Divergence tick 2 must stay active with opposite signs
+    # Divergence tick 20 must stay active with opposite signs
     assert adv[2] > 0.0
     assert adv[7] < 0.0
-    # Episode balance must give shorter episode 102 stronger per-state magnitude at tick 2
+    # Episode balance must give shorter episode 102 stronger per-state magnitude at tick 20
     assert abs(adv[7]) > abs(adv[2])
-    # Value-uncertainty focusing must strictly downweight garbage-time tick 4 (|V|=0.96) vs contested tick 2 (|V|=0.05)
-    assert adv[2] > adv[3] > adv[4] > 0.0
+    # Exact zero planet-weighted mean across active post-fork states (prevents HOLD/LAUNCH drift)
+    assert abs(float((adv.astype(np.float64) * valid_cnts).sum())) < 1e-4
+    # t>=35 value-focusing must strictly downweight garbage-time tick 80 (|V|=0.96) vs contested midgame tick 40 (|V|=0.10)
+    assert adv[3] > adv[2] > adv[4] > 0.0
+
+
+def test_rl_finetune_strict_gt_and_hober_guard_reject_ties_and_anchor_gaming(tmp_path, monkeypatch):
+    import rl_finetune_transformer as rft
+
+    cfg = {
+        "d_model": 32,
+        "n_heads": 2,
+        "n_layers": 2,
+        "dim_ff": 64,
+        "feature_version": 2,
+        "arch_version": 3,
+        "target_cond_launch": True,
+        "tl_channels": 16,
+        "tl_blocks": 1,
+        "tl_kernel": 3,
+    }
+    m0 = PlanetTimelineTransformer(**cfg)
+    init_p = tmp_path / "init.pt"
+    out_p = tmp_path / "out_guard.pt"
+    torch.save({"model_config": m0.config, "model_state_dict": m0.state_dict()}, init_p)
+
+    # Iter 0 baseline: hober=0.50, init=0.50 -> score=0.50
+    # Iter 1: exact tie (0.50) -> MUST NOT promote
+    # Iter 2: games init (0.95) while hober drops (0.45) -> even if score higher, MUST NOT promote
+    eval_seq = iter(
+        [
+            {"per_tag_2p": {"init": 0.50, "hober": 0.50}, "avg_2p": 0.50, "eval_4p_wr": 1.0, "eval_4p_rank": 1.0, "eval_score": 0.50, "total_games": 8},
+            {"per_tag_2p": {"init": 0.50, "hober": 0.50}, "avg_2p": 0.50, "eval_4p_wr": 1.0, "eval_4p_rank": 1.0, "eval_score": 0.50, "total_games": 8},
+            {"per_tag_2p": {"init": 0.95, "hober": 0.45}, "avg_2p": 0.525, "eval_4p_wr": 1.0, "eval_4p_rank": 1.0, "eval_score": 0.525, "total_games": 8},
+        ]
+    )
+    monkeypatch.setattr(rft, "_eval_vs_anchors_parallel", lambda **kwargs: next(eval_seq))
+
+    rc = rft.main(
+        [
+            "--init", str(init_p), "--out", str(out_p),
+            "--iterations", "2", "--episodes-per-iter", "2", "--workers", "1",
+            "--device", "cpu", "--ppo-epochs", "1", "--batch-size", "8", "--lr", "1e-4",
+            "--two-player-only", "--no-weak-opps", "--eval-every", "1", "--eval-pairs", "1",
+            "--hober-eval-seed-base", "25000", "--keep-init-on-no-improve", "--max-steps", "12",
+        ]
+    )
+    assert rc == 0
+    saved = torch.load(out_p, map_location="cpu", weights_only=False)
+    assert saved["promoted"] is False
+
+
+def test_hober_lightweight_state_parity_and_factorized_sampling():
+    from orbit_wars_bot.fast_sim import FastOrbitSim
+    from orbit_wars_bot.hober_sparring import build_hober_inputs_fast, build_hober_lightweight_state
+    from orbit_wars_bot.planet_transformer import build_shared_planet_physics, extract_planet_features
+
+    sim = FastOrbitSim.from_seed(seed=25005, num_agents=2, max_steps=120)
+    obs = sim.to_observation(player=0)
+    sh = build_shared_planet_physics(obs, max_speed=sim.ship_speed)
+    for pid in (0, 1):
+        full_enc = extract_planet_features(obs, player=pid, max_speed=sim.ship_speed, feature_version=2, shared_physics=sh)
+        lite_enc = build_hober_lightweight_state(sh, pid)
+        assert full_enc.planet_ids == lite_enc.planet_ids
+        assert full_enc.expiring_comet_indices == lite_enc.expiring_comet_indices
+        assert np.array_equal(full_enc.owned_mask, lite_enc.owned_mask)
+        assert np.array_equal(full_enc.legal_edges, lite_enc.legal_edges)
+        x1, tm1, bm1, lm1, tgm1 = build_hober_inputs_fast(full_enc, sh)
+        x2, tm2, bm2, lm2, tgm2 = build_hober_inputs_fast(lite_enc, sh)
+        assert np.array_equal(x1, x2)
+        assert np.array_equal(tm1, tm2) and np.array_equal(bm1, bm2)
+        assert np.array_equal(lm1, lm2) and np.array_equal(tgm1, tgm2)
 
 
 def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
     import rl_finetune_transformer as rft
 
     dials = json.loads((REPO_ROOT / "configs" / "colab_wave27_dials.json").read_text(encoding="utf-8"))
-    assert dials["schema_version"] >= 3
+    assert dials["schema_version"] >= 4
     assert dials["gpu_rollouts"] is True
     assert dials["grpo_episode_balance"] is True
     assert dials["grpo_mask_common_prefix"] is True
-    assert dials["value_focus_alpha"] >= 0.5
+    assert dials["value_focus_alpha"] >= 0.75
     assert dials["hober_tta"] is True
+    assert dials["hober_temperature"] == 0.0
+    assert dials["max_steps"] >= 340
+    assert dials["base_lr"] <= 8e-6
+    assert 0.0 < dials["early_lr_mult"] < 1.0
+    assert dials["cross_round_eval_games"] >= 100
 
     cfg = {
         "d_model": 32,
         "n_heads": 2,
-        "n_layers": 1,
+        "n_layers": 4,
         "dim_ff": 64,
         "feature_version": 2,
         "arch_version": 3,
@@ -391,7 +466,11 @@ def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
             "--grpo-episode-balance",
             "--grpo-mask-common-prefix",
             "--value-focus-alpha",
-            "0.75",
+            "0.85",
+            "--early-lr-mult",
+            "0.20",
+            "--late-layers",
+            "2",
             "--workers",
             "1",
             "--device",
@@ -401,7 +480,7 @@ def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
             "--batch-size",
             "16",
             "--lr",
-            "1e-4",
+            "6e-6",
             "--factorized-sample",
             "--exact-factorized-ppo",
             "--decoupled-logit-tta",
