@@ -30,15 +30,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
-os.environ.setdefault("JAX_PLATFORMS", "cpu")
-os.environ.setdefault(
-    "XLA_FLAGS",
-    "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1",
-)
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -48,8 +43,14 @@ if str(REPO_ROOT / "scripts") not in sys.path:
 
 from orbit_wars_bot.fast_sim import FastOrbitSim  # noqa: E402
 from orbit_wars_bot.planet_transformer import (  # noqa: E402
+    EDGE_FEAT_DIM,
+    PLANET_FEAT_DIM,
+    TIMELINE_HORIZON,
+    EncodedPlanetState,
     EnsemblePlanetTransformerAgent,
     PlanetTransformerAgent,
+    apply_d4_planet_feats,
+    apply_d4_timeline_feats,
     build_shared_planet_physics,
     extract_planet_features,
 )
@@ -68,15 +69,19 @@ def _configure_worker() -> None:
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["JAX_PLATFORM_NAME"] = "cpu"
     os.environ["JAX_PLATFORMS"] = "cpu"
+    os.environ.setdefault(
+        "XLA_FLAGS",
+        "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1",
+    )
     torch.set_num_threads(1)
 
 
-def _get_worker_hober():
+def _get_worker_hober(prefer_gpu: bool = False):
     global _WORKER_HOBER
     if _WORKER_HOBER is None:
         from orbit_wars_bot.hober_sparring import FastHoberSparringModel
 
-        _WORKER_HOBER = FastHoberSparringModel()
+        _WORKER_HOBER = FastHoberSparringModel(prefer_gpu=prefer_gpu)
     return _WORKER_HOBER
 
 
@@ -101,6 +106,7 @@ def _build_pt_agent(
     force_all_in: bool,
     decoupled_logit: bool,
     use_d4_tta: bool = True,
+    device: str = "cpu",
 ):
     if len(ckpts) == 1:
         return PlanetTransformerAgent(
@@ -110,7 +116,7 @@ def _build_pt_agent(
             use_d4_tta=use_d4_tta,
             force_all_in=force_all_in,
             decoupled_logit_tta=decoupled_logit,
-            device="cpu",
+            device=device,
         )
     return EnsemblePlanetTransformerAgent(
         checkpoint_paths=ckpts,
@@ -120,7 +126,7 @@ def _build_pt_agent(
         use_d4_tta=use_d4_tta,
         force_all_in=force_all_in,
         decoupled_logit=decoupled_logit,
-        device="cpu",
+        device=device,
     )
 
 
@@ -206,6 +212,345 @@ def _act_pt_with_shared(agent: Any, obs_player: Dict[str, Any], shared_phys: Dic
         force_all_in=agent.force_all_in,
         max_speed=max_speed,
     )
+
+
+@torch.no_grad()
+def _predict_single_agent_tta_batch(
+    agent: PlanetTransformerAgent,
+    encs: Sequence[EncodedPlanetState],
+    *,
+    amp_bf16: bool = False,
+    max_views_per_chunk: int = 256,
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Run batched (B x K_tta) forward pass matching PlanetTransformerAgent.predict_probs_and_value."""
+    m = len(encs)
+    if m == 0:
+        return [], []
+    ns = [len(e.planet_ids) for e in encs]
+    max_n = max(ns)
+    if max_n == 0:
+        return (
+            [np.zeros((0, 1), dtype=np.float32) for _ in range(m)],
+            [np.zeros((0, 0), dtype=np.float32) for _ in range(m)],
+        )
+
+    syms = agent._tta_symmetries()
+    k_views = len(syms)
+    tl_dim = int(agent.timeline_dim)
+    b_tot = m * k_views
+    pf_np = np.zeros((b_tot, max_n, PLANET_FEAT_DIM), dtype=np.float32)
+    tf_np = np.zeros((b_tot, max_n, TIMELINE_HORIZON, tl_dim), dtype=np.float32)
+    ef_np = np.zeros((b_tot, max_n, max_n, EDGE_FEAT_DIM), dtype=np.float32)
+    pm_np = np.zeros((b_tot, max_n), dtype=bool)
+    le_np = np.zeros((b_tot, max_n, max_n), dtype=bool)
+
+    for b_idx, (e, n_i) in enumerate(zip(encs, ns)):
+        if n_i == 0:
+            for v_idx in range(k_views):
+                pm_np[b_idx * k_views + v_idx, 0] = True
+            continue
+        tf_base = e.timeline_feats[..., :tl_dim]
+        for v_idx, (k_rot, flip_x) in enumerate(syms):
+            row = b_idx * k_views + v_idx
+            pf_np[row, :n_i] = (
+                apply_d4_planet_feats(e.planet_feats, k_rot=k_rot, flip_x=flip_x)
+                if (k_rot or flip_x)
+                else e.planet_feats
+            )
+            tf_np[row, :n_i] = (
+                apply_d4_timeline_feats(tf_base, k_rot=k_rot, flip_x=flip_x)
+                if (k_rot or flip_x)
+                else tf_base
+            )
+            ef_np[row, :n_i, :n_i] = e.edge_feats
+            pm_np[row, :n_i] = True
+            le_np[row, :n_i, :n_i] = e.legal_edges
+
+    dev = agent.device
+    use_bf16 = bool(amp_bf16 and dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    want_frac = not agent.force_all_in
+    games_per_chunk = max(1, int(max_views_per_chunk) // max(1, k_views))
+
+    probs_out: List[np.ndarray] = []
+    fracs_out: List[np.ndarray] = []
+    for g0 in range(0, m, games_per_chunk):
+        g1 = min(m, g0 + games_per_chunk)
+        r0 = g0 * k_views
+        r1 = g1 * k_views
+        c_games = g1 - g0
+        pf_t = torch.from_numpy(pf_np[r0:r1]).to(dev, non_blocking=(dev.type == "cuda"))
+        tf_t = torch.from_numpy(tf_np[r0:r1]).to(dev, non_blocking=(dev.type == "cuda"))
+        ef_t = torch.from_numpy(ef_np[r0:r1]).to(dev, non_blocking=(dev.type == "cuda"))
+        pm_t = torch.from_numpy(pm_np[r0:r1]).to(dev, non_blocking=(dev.type == "cuda"))
+        le_t = torch.from_numpy(le_np[r0:r1]).to(dev, non_blocking=(dev.type == "cuda"))
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            logits, fracs, _ = agent.model(
+                pf_t,
+                tf_t,
+                ef_t,
+                pm_t,
+                legal_edges=le_t,
+                compute_frac=want_frac,
+            )
+        logits = logits.float().view(c_games, k_views, max_n, max_n + 1)
+        le_g = le_t.view(c_games, k_views, max_n, max_n)[:, 0]  # (c_games, max_n, max_n)
+        hold_ones = torch.ones((c_games, max_n, 1), dtype=torch.bool, device=dev)
+        mask_g = torch.cat([hold_ones, le_g], dim=-1)  # (c_games, max_n, max_n+1)
+        logits = logits.masked_fill(~mask_g.unsqueeze(1), -1e9)
+        if agent.decoupled_logit_tta and k_views > 1 and getattr(agent.model, "arch_version", 1) >= 2:
+            lp_all = F.log_softmax(logits, dim=-1)
+            lp_h = lp_all[..., 0]
+            has_l = le_g.any(dim=-1)
+            safe_l = le_g | (~has_l.unsqueeze(-1))
+            lp_l = torch.logsumexp(lp_all[..., 1:].masked_fill(~safe_l.unsqueeze(1), -1e9), dim=-1)
+            launch_z = (lp_l - lp_h).clamp(-15.0, 15.0)
+            mean_p_l = torch.where(has_l, torch.sigmoid(launch_z.mean(dim=1)), torch.zeros_like(has_l, dtype=torch.float32))
+            cond_tgt = (lp_all[..., 1:] - lp_l.unsqueeze(-1)).masked_fill(~safe_l.unsqueeze(1), -1e9)
+            mean_p_t = F.softmax(cond_tgt.mean(dim=1).masked_fill(~safe_l, -1e9), dim=-1).masked_fill(~le_g, 0.0)
+            probs_chunk = torch.cat([(1.0 - mean_p_l).unsqueeze(-1), mean_p_l.unsqueeze(-1) * mean_p_t], dim=-1).cpu().numpy()
+        else:
+            probs_chunk = F.softmax(logits, dim=-1).mean(dim=1).cpu().numpy()
+
+        fracs_chunk = (
+            fracs.float().view(c_games, k_views, max_n, max_n).mean(dim=1).cpu().numpy()
+            if fracs is not None
+            else None
+        )
+        for local_i in range(c_games):
+            n_i = ns[g0 + local_i]
+            if n_i == 0:
+                probs_out.append(np.zeros((0, 1), dtype=np.float32))
+                fracs_out.append(np.zeros((0, 0), dtype=np.float32))
+            else:
+                probs_out.append(probs_chunk[local_i, :n_i, : n_i + 1])
+                fracs_out.append(
+                    fracs_chunk[local_i, :n_i, :n_i]
+                    if fracs_chunk is not None
+                    else np.ones((n_i, n_i), dtype=np.float32)
+                )
+    return probs_out, fracs_out
+
+
+def _act_pt_batch_with_shared(
+    agent: Any,
+    obs_list: Sequence[Dict[str, Any]],
+    shared_phys_list: Sequence[Dict[str, Any]],
+    max_speeds: Sequence[float],
+    *,
+    amp_bf16: bool = False,
+) -> List[List[List[float]]]:
+    """Batched TTA inference + C++ intercept decoding for single or ensemble PT agents."""
+    m = len(obs_list)
+    if m == 0:
+        return []
+    if isinstance(agent, EnsemblePlanetTransformerAgent):
+        fvs = sorted({a.feature_version for a in agent.agents})
+        encs_by_fv: Dict[int, List[EncodedPlanetState]] = {
+            fv: [
+                extract_planet_features(obs, max_speed=spd, feature_version=fv, shared_physics=sh)
+                for obs, sh, spd in zip(obs_list, shared_phys_list, max_speeds)
+            ]
+            for fv in fvs
+        }
+        base_encs = encs_by_fv[agent.agents[0].feature_version]
+        active = [i for i, e in enumerate(base_encs) if e.planet_ids and np.any(e.owned_mask)]
+        out_moves: List[List[List[float]]] = [[] for _ in range(m)]
+        if not active:
+            return out_moves
+
+        per_agent_probs: List[List[np.ndarray]] = []
+        per_agent_fracs: List[List[np.ndarray]] = []
+        for sub_ag in agent.agents:
+            sub_encs = [encs_by_fv[sub_ag.feature_version][i] for i in active]
+            p_list, f_list = _predict_single_agent_tta_batch(sub_ag, sub_encs, amp_bf16=amp_bf16)
+            per_agent_probs.append(p_list)
+            per_agent_fracs.append(f_list)
+
+        decoder = agent.agents[0]
+        for pos, g_idx in enumerate(active):
+            enc = base_encs[g_idx]
+            n = len(enc.planet_ids)
+            fracs_acc = np.zeros((n, n), dtype=np.float64)
+            if agent.decoupled_logit:
+                legal = enc.legal_edges
+                has_legal = np.any(legal, axis=-1, keepdims=True)
+                launch_logit_acc = np.zeros((n, 1), dtype=np.float64)
+                log_tgt_acc = np.zeros((n, n), dtype=np.float64)
+                for a_idx, w in enumerate(agent.weights):
+                    p = per_agent_probs[a_idx][pos]
+                    f = per_agent_fracs[a_idx][pos]
+                    p_hold_k = np.clip(p[:, :1].astype(np.float64), 1e-6, 1.0 - 1e-6)
+                    p_launch_k = 1.0 - p_hold_k
+                    launch_logit_acc += w * (np.log(p_launch_k) - np.log(p_hold_k))
+                    cond_k = np.where(
+                        legal,
+                        np.clip(p[:, 1:].astype(np.float64) / np.maximum(p_launch_k, 1e-7), 1e-8, 1.0),
+                        1.0,
+                    )
+                    log_tgt_acc += w * np.log(cond_k)
+                    fracs_acc += w * f
+                p_launch = 1.0 / (1.0 + np.exp(-np.clip(launch_logit_acc, -20.0, 20.0)))
+                p_hold = 1.0 - p_launch
+                masked_tgt = np.where(legal, log_tgt_acc, -1e9)
+                max_t = np.max(masked_tgt, axis=-1, keepdims=True)
+                exp_t = np.where(legal, np.exp(masked_tgt - max_t), 0.0)
+                sum_t = np.sum(exp_t, axis=-1, keepdims=True)
+                p_tgt = np.where(has_legal & (sum_t > 0.0), exp_t / np.maximum(sum_t, 1e-12), 0.0)
+                probs = np.concatenate([p_hold, p_launch * p_tgt], axis=-1).astype(np.float32)
+            else:
+                probs_acc = np.zeros((n, n + 1), dtype=np.float64)
+                for a_idx, w in enumerate(agent.weights):
+                    probs_acc += w * per_agent_probs[a_idx][pos]
+                    fracs_acc += w * per_agent_fracs[a_idx][pos]
+                probs = probs_acc.astype(np.float32)
+            out_moves[g_idx] = decoder._decode_plan(
+                enc,
+                probs,
+                fracs_acc.astype(np.float32),
+                launch_threshold=agent.launch_threshold,
+                force_all_in=agent.force_all_in,
+                max_speed=max_speeds[g_idx],
+            )
+        return out_moves
+
+    encs = [
+        extract_planet_features(obs, max_speed=spd, feature_version=agent.feature_version, shared_physics=sh)
+        for obs, sh, spd in zip(obs_list, shared_phys_list, max_speeds)
+    ]
+    active = [i for i, e in enumerate(encs) if e.planet_ids and np.any(e.owned_mask)]
+    out_moves = [[] for _ in range(m)]
+    if not active:
+        return out_moves
+    p_list, f_list = _predict_single_agent_tta_batch(agent, [encs[i] for i in active], amp_bf16=amp_bf16)
+    for pos, g_idx in enumerate(active):
+        out_moves[g_idx] = agent._decode_plan(
+            encs[g_idx],
+            p_list[pos],
+            f_list[pos],
+            launch_threshold=agent.launch_threshold,
+            force_all_in=agent.force_all_in,
+            max_speed=max_speeds[g_idx],
+        )
+    return out_moves
+
+
+def _run_batched_eval(
+    tasks: Sequence[Tuple[Any, ...]],
+    *,
+    device_str: str,
+    amp_bf16: bool,
+    eval_batch: int,
+) -> List[Dict[str, Any]]:
+    """Run 2P Lockbox or Mirror tasks in lockstep batches on CUDA (or CPU) for ~10-20x speedup."""
+    if not tasks:
+        return []
+    _, _, _, mode, ckpts, weights, opp_ckpts, launch_threshold, force_all_in, decoupled_logit, use_d4_tta, max_steps, hober_tta = tasks[0]
+    assert mode in ("2p_hober", "2p_ckpt")
+    cand = _build_pt_agent(
+        ckpts,
+        weights,
+        launch_threshold=launch_threshold,
+        force_all_in=force_all_in,
+        decoupled_logit=decoupled_logit,
+        use_d4_tta=use_d4_tta,
+        device=device_str,
+    )
+    prefer_gpu = device_str.startswith("cuda")
+    hober = _get_worker_hober(prefer_gpu=prefer_gpu) if mode == "2p_hober" else None
+    opp_pt = (
+        _build_pt_agent(
+            opp_ckpts,
+            None,
+            launch_threshold=launch_threshold,
+            force_all_in=force_all_in,
+            decoupled_logit=decoupled_logit,
+            use_d4_tta=use_d4_tta,
+            device=device_str,
+        )
+        if mode == "2p_ckpt"
+        else None
+    )
+
+    rows: List[Dict[str, Any]] = []
+    batch_sz = max(1, int(eval_batch))
+    for b0 in range(0, len(tasks), batch_sz):
+        chunk = tasks[b0 : b0 + batch_sz]
+        m = len(chunk)
+        sims = [FastOrbitSim.from_seed(seed=int(t[1]), num_agents=2, max_steps=int(t[11])) for t in chunk]
+        cand_slots = [int(t[2]) for t in chunk]
+        lats: List[List[float]] = [[] for _ in range(m)]
+        done = [s.done for s in sims]
+
+        while not all(done):
+            active = [i for i in range(m) if not done[i]]
+            cand_obs: List[Dict[str, Any]] = []
+            opp_obs: List[Dict[str, Any]] = []
+            sh_list: List[Dict[str, Any]] = []
+            spds: List[float] = []
+            for idx in active:
+                sim = sims[idx]
+                obs_p0 = sim.to_observation(player=0)
+                sh = build_shared_planet_physics(obs_p0, max_speed=sim.ship_speed)
+                cs = cand_slots[idx]
+                oslot = 1 - cs
+                cand_obs.append(obs_p0 if cs == 0 else {**obs_p0, "player": cs})
+                opp_obs.append(obs_p0 if oslot == 0 else {**obs_p0, "player": oslot})
+                sh_list.append(sh)
+                spds.append(sim.ship_speed)
+
+            t0 = time.perf_counter()
+            cand_moves = _act_pt_batch_with_shared(cand, cand_obs, sh_list, spds, amp_bf16=amp_bf16)
+            dt_per_game_ms = ((time.perf_counter() - t0) * 1000.0) / max(1, len(active))
+
+            if hober is not None:
+                opp_encs = [
+                    extract_planet_features(obs, max_speed=spd, feature_version=2, shared_physics=sh)
+                    for obs, sh, spd in zip(opp_obs, sh_list, spds)
+                ]
+                opp_moves = hober.act_batch(
+                    opp_encs,
+                    sh_list,
+                    rotation_tta=hober_tta,
+                    launch_threshold=0.53,
+                    temperature=0.0,
+                )
+            else:
+                assert opp_pt is not None
+                opp_moves = _act_pt_batch_with_shared(opp_pt, opp_obs, sh_list, spds, amp_bf16=amp_bf16)
+
+            for pos, idx in enumerate(active):
+                cs = cand_slots[idx]
+                acts = [[], []]
+                acts[cs] = cand_moves[pos]
+                acts[1 - cs] = opp_moves[pos]
+                sims[idx].step(acts)
+                lats[idx].append(dt_per_game_ms)
+                if sims[idx].done:
+                    done[idx] = True
+
+        for i, t in enumerate(chunk):
+            sim = sims[i]
+            cs = cand_slots[i]
+            winner = sim.winner()
+            if winner == cs:
+                outcome, score, rank = "W", 1.0, 1.0
+            elif winner < 0:
+                outcome, score, rank = "D", 0.5, 1.5
+            else:
+                outcome, score, rank = "L", 0.0, 2.0
+            rows.append(
+                {
+                    "game_idx": int(t[0]),
+                    "seed": int(t[1]),
+                    "slot": cs,
+                    "outcome": outcome,
+                    "score": score,
+                    "rank": rank,
+                    "steps": int(sim.step_count),
+                    "latencies_ms": lats[i],
+                }
+            )
+    return rows
 
 
 def _run_one_game(task: Tuple[Any, ...]) -> Dict[str, Any]:
@@ -409,9 +754,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--games", type=int, default=200)
     parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 2))
+    parser.add_argument("--device", choices=["cpu", "cuda", "auto"], default="cpu", help="Inference device ('auto'/'cuda' enables batched GPU lockstep eval for 2P modes).")
+    parser.add_argument("--amp-bf16", action="store_true", help="Use CUDA bfloat16 autocast during batched GPU eval.")
+    parser.add_argument("--eval-batch", type=int, default=0, help="Lockstep batch size for batched eval (0=auto: 64 on CUDA, 1 on CPU).")
     parser.add_argument("--launch-threshold", type=float, default=0.53)
     parser.add_argument("--rot-tta-only", action="store_true", help="Use 4x rotational TTA instead of standard 8x D4 TTA (faster screening).")
-    parser.add_argument("--no-all-in", action="store_true", help="Disable force_all_in (auto-disabled for 4p_subham).")
+    parser.add_argument("--no-all-in", action="store_true", help="Disable force_all_in.")
     parser.add_argument("--no-decoupled-logit", action="store_true", help="Use prob-space averaging instead of decoupled-logit.")
     parser.add_argument("--no-hober-tta", action="store_true", help="Disable 4x TTA on Hober (not recommended for Lockbox).")
     parser.add_argument("--json-out", default="", help="Optional JSON summary output path.")
@@ -431,10 +779,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     label = args.label or "+".join(Path(p).stem for p in ckpts)
     num_players = 4 if args.mode == "4p_subham" else 2
-    force_all_in = (not args.no_all_in) and (args.mode != "4p_subham")
+    force_all_in = not args.no_all_in
     decoupled_logit = not args.no_decoupled_logit
     use_d4_tta = not args.rot_tta_only
     hober_tta = not args.no_hober_tta
+
+    if args.device == "auto":
+        device_str = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        device_str = args.device
+    if device_str == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+    eff_eval_batch = int(args.eval_batch) if int(args.eval_batch) > 0 else (64 if device_str == "cuda" else 1)
+    use_batched = (args.mode in ("2p_hober", "2p_ckpt")) and (device_str == "cuda" or eff_eval_batch > 1)
 
     tasks = [
         (
@@ -457,7 +816,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     t0 = time.time()
     n_workers = max(1, min(int(args.workers), len(tasks)))
-    if n_workers == 1:
+    if use_batched:
+        rows = _run_batched_eval(
+            tasks,
+            device_str=device_str,
+            amp_bf16=bool(args.amp_bf16),
+            eval_batch=eff_eval_batch,
+        )
+    elif n_workers == 1:
         rows = [_run_one_game(t) for t in tasks]
     else:
         with ProcessPoolExecutor(max_workers=n_workers, mp_context=mp.get_context("spawn")) as ex:

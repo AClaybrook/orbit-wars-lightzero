@@ -74,12 +74,12 @@ _WORKER_OPP_CACHE: Dict[str, PlanetTimelineTransformer] = {}
 _HOBER_SENTINEL = "__HOBER__"
 
 
-def _get_worker_hober():
+def _get_worker_hober(prefer_gpu: bool = False):
     global _WORKER_HOBER
     if _WORKER_HOBER is None:
         from orbit_wars_bot.hober_sparring import FastHoberSparringModel
 
-        _WORKER_HOBER = FastHoberSparringModel()
+        _WORKER_HOBER = FastHoberSparringModel(prefer_gpu=prefer_gpu)
     return _WORKER_HOBER
 
 
@@ -506,6 +506,8 @@ def collect_episode(
             "returns": np.zeros((0,), np.float32),
             "step_ticks": np.zeros((0,), np.int32),
             "is_hober": np.zeros((0,), bool),
+            "ref_vals": np.zeros((0,), np.float32),
+            "ep_id": np.zeros((0,), np.int64),
             "aux_owner": np.zeros((0, MAX_PLANETS), np.int64),
             "aux_ships": np.zeros((0, MAX_PLANETS), np.float32),
             "aux_valid": np.zeros((0, MAX_PLANETS), bool),
@@ -553,6 +555,8 @@ def collect_episode(
         "returns": rets,
         "step_ticks": np.asarray(traj_steps, dtype=np.int32),
         "is_hober": np.full((T,), opponent_kind == "hober", dtype=bool),
+        "ref_vals": np.asarray(traj_vals, dtype=np.float32),
+        "ep_id": np.full((T,), int(seed) * 13 + int(hero_slot_val), dtype=np.int64),
         "aux_owner": np.stack(traj_ao, axis=0),
         "aux_ships": np.stack(traj_ash, axis=0),
         "aux_valid": np.stack(traj_av, axis=0),
@@ -621,8 +625,10 @@ def _batched_policy_steps(
     factorized_sample: bool = False,
     target_temperature: float = 0.30,
     exact_factorized_ppo: bool = False,
+    device: Optional[torch.device] = None,
+    amp_bf16: bool = False,
 ) -> List[Tuple[List[List[float]], np.ndarray, np.ndarray, float]]:
-    """Run one batched CPU forward pass over ``len(encs)`` active games simultaneously."""
+    """Run one batched CPU or GPU forward pass over ``len(encs)`` active games simultaneously."""
     b_cnt = len(encs)
     if b_cnt == 0:
         return []
@@ -648,29 +654,37 @@ def _batched_policy_steps(
         pm[b, :n] = True
         le[b, :n, :n] = e.legal_edges
 
-    pf_t = torch.from_numpy(pf)
-    tf_t = torch.from_numpy(tf)
-    ef_t = torch.from_numpy(ef)
-    pm_t = torch.from_numpy(pm)
-    le_t = torch.from_numpy(le)
+    infer_dev = device if device is not None else next(model.parameters()).device
+    nb = infer_dev.type == "cuda"
+    use_bf16 = bool(amp_bf16 and infer_dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    pf_t = torch.from_numpy(pf).to(infer_dev, non_blocking=nb)
+    tf_t = torch.from_numpy(tf).to(infer_dev, non_blocking=nb)
+    ef_t = torch.from_numpy(ef).to(infer_dev, non_blocking=nb)
+    pm_t = torch.from_numpy(pm).to(infer_dev, non_blocking=nb)
+    le_t = torch.from_numpy(le).to(infer_dev, non_blocking=nb)
 
-    logits, fracs, vals = model(pf_t, tf_t, ef_t, pm_t, legal_edges=le_t, compute_frac=(not force_all_in))
-    hold_ok = torch.ones((b_cnt, max_n, 1), dtype=torch.bool)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        logits, fracs, vals = model(pf_t, tf_t, ef_t, pm_t, legal_edges=le_t, compute_frac=(not force_all_in))
+    logits = logits.float()
+    vals = vals.float()
+    if fracs is not None:
+        fracs = fracs.float()
+    hold_ok = torch.ones((b_cnt, max_n, 1), dtype=torch.bool, device=infer_dev)
     mask = torch.cat([hold_ok, le_t], dim=-1)
     logits = logits.masked_fill(~mask, -1e9)
     thr_logit = float(np.log(max(1e-5, launch_threshold) / max(1e-5, 1.0 - launch_threshold)))
     t_l = max(1e-3, float(temperature))
     t_t = max(1e-3, float(target_temperature))
     if exact_factorized_ppo and sample and factorized_sample:
-        logp = factorized_log_probs(logits, mask, t_l, t_t, thr_logit).numpy()
+        logp = factorized_log_probs(logits, mask, t_l, t_t, thr_logit).cpu().numpy()
     else:
-        logp = F.log_softmax(logits, dim=-1).numpy()
+        logp = F.log_softmax(logits, dim=-1).cpu().numpy()
     if sample and (not factorized_sample) and temperature > 1e-4:
-        sprobs = F.softmax(logits / temperature, dim=-1).numpy()
+        sprobs = F.softmax(logits / temperature, dim=-1).cpu().numpy()
     else:
-        sprobs = F.softmax(logits, dim=-1).numpy()
-    fracs_np = fracs.numpy() if fracs is not None else None
-    vals_np = vals.numpy()
+        sprobs = F.softmax(logits, dim=-1).cpu().numpy()
+    fracs_np = fracs.cpu().numpy() if fracs is not None else None
+    vals_np = vals.cpu().numpy()
 
     out: List[Tuple[List[List[float]], np.ndarray, np.ndarray, float]] = []
     for b, e in enumerate(encs):
@@ -755,6 +769,8 @@ def collect_episodes_batched_2p(
     factorized_sample: bool = False,
     target_temperature: float = 0.30,
     exact_factorized_ppo: bool = False,
+    infer_device: Optional[torch.device] = None,
+    amp_bf16: bool = False,
 ) -> List[Tuple[Dict[str, np.ndarray], Dict[str, float]]]:
     """Run ``len(specs)`` 2P neural-pool or live `#2 Hober Malloc` games in lockstep with shared physics."""
     m = len(specs)
@@ -856,6 +872,8 @@ def collect_episodes_batched_2p(
             factorized_sample=factorized_sample,
             target_temperature=target_temperature,
             exact_factorized_ppo=exact_factorized_ppo,
+            device=infer_device,
+            amp_bf16=amp_bf16,
         )
         if hober_opp is not None:
             o_moves_list = hober_opp.act_batch(
@@ -880,6 +898,8 @@ def collect_episodes_batched_2p(
                 rngs=act_rngs,
                 factorized_sample=factorized_sample,
                 target_temperature=target_temperature,
+                device=infer_device,
+                amp_bf16=amp_bf16,
             )
             o_moves_list = [o_out[k][0] for k in range(len(active))]
 
@@ -991,6 +1011,8 @@ def collect_episodes_batched_2p(
                 "is_hober": np.zeros((0,), bool),
                 "group_id": np.zeros((0,), np.int64),
                 "term_rew": np.zeros((0,), np.float32),
+                "ref_vals": np.zeros((0,), np.float32),
+                "ep_id": np.zeros((0,), np.int64),
                 "aux_owner": np.zeros((0, MAX_PLANETS), np.int64),
                 "aux_ships": np.zeros((0, MAX_PLANETS), np.float32),
                 "aux_valid": np.zeros((0, MAX_PLANETS), bool),
@@ -1037,6 +1059,8 @@ def collect_episodes_batched_2p(
             "is_hober": np.full((t_len,), hober_opp is not None, dtype=bool),
             "group_id": np.full((t_len,), gid, dtype=np.int64),
             "term_rew": np.full((t_len,), float(term_rew), dtype=np.float32),
+            "ref_vals": np.asarray(vals, dtype=np.float32),
+            "ep_id": np.full((t_len,), int(parsed_specs[idx][3]), dtype=np.int64),
             "aux_owner": np.stack(traj_ao, axis=0),
             "aux_ships": np.stack(traj_ash, axis=0),
             "aux_valid": np.stack(traj_av, axis=0),
@@ -1369,6 +1393,188 @@ def _eval_vs_fixed_anchor(
     }
 
 
+@torch.no_grad()
+def _batched_tta_eval_moves(
+    model: PlanetTimelineTransformer,
+    encs: Sequence[EncodedPlanetState],
+    *,
+    launch_threshold: float,
+    force_all_in: bool,
+    decoupled_logit_tta: bool,
+    use_d4_tta: bool = True,
+    amp_bf16: bool = False,
+    max_views_per_chunk: int = 256,
+) -> List[List[List[float]]]:
+    """Batched 8x D4 (or 4x rot) deterministic TTA move decoding on GPU/CPU for in-loop eval."""
+    m = len(encs)
+    if m == 0:
+        return []
+    active = [i for i, e in enumerate(encs) if len(e.planet_ids) > 0 and np.any(e.owned_mask)]
+    moves_out: List[List[List[float]]] = [[] for _ in range(m)]
+    if not active:
+        return moves_out
+
+    syms = [(k, f) for f in (False, True) for k in range(4)] if use_d4_tta else [(k, False) for k in range(4)]
+    k_views = len(syms)
+    sub_encs = [encs[i] for i in active]
+    ns = [len(e.planet_ids) for e in sub_encs]
+    max_n = max(ns)
+    tl_dim = int(getattr(model, "timeline_dim", 8))
+    b_tot = len(sub_encs) * k_views
+
+    pf_np = np.zeros((b_tot, max_n, 22), dtype=np.float32)
+    tf_np = np.zeros((b_tot, max_n, 20, tl_dim), dtype=np.float32)
+    ef_np = np.zeros((b_tot, max_n, max_n, 12), dtype=np.float32)
+    pm_np = np.zeros((b_tot, max_n), dtype=bool)
+    le_np = np.zeros((b_tot, max_n, max_n), dtype=bool)
+    for b_idx, (e, n_i) in enumerate(zip(sub_encs, ns)):
+        tf_base = e.timeline_feats[..., :tl_dim]
+        for v_idx, (kr, fx) in enumerate(syms):
+            row = b_idx * k_views + v_idx
+            pf_np[row, :n_i] = apply_d4_planet_feats(e.planet_feats, k_rot=kr, flip_x=fx) if (kr or fx) else e.planet_feats
+            tf_np[row, :n_i] = apply_d4_timeline_feats(tf_base, k_rot=kr, flip_x=fx) if (kr or fx) else tf_base
+            ef_np[row, :n_i, :n_i] = e.edge_feats
+            pm_np[row, :n_i] = True
+            le_np[row, :n_i, :n_i] = e.legal_edges
+
+    dev = next(model.parameters()).device
+    nb = dev.type == "cuda"
+    use_bf16 = bool(amp_bf16 and dev.type == "cuda" and torch.cuda.is_bf16_supported())
+    games_per_chunk = max(1, int(max_views_per_chunk) // k_views)
+
+    for g0 in range(0, len(sub_encs), games_per_chunk):
+        g1 = min(len(sub_encs), g0 + games_per_chunk)
+        r0, r1 = g0 * k_views, g1 * k_views
+        c_games = g1 - g0
+        pf_t = torch.from_numpy(pf_np[r0:r1]).to(dev, non_blocking=nb)
+        tf_t = torch.from_numpy(tf_np[r0:r1]).to(dev, non_blocking=nb)
+        ef_t = torch.from_numpy(ef_np[r0:r1]).to(dev, non_blocking=nb)
+        pm_t = torch.from_numpy(pm_np[r0:r1]).to(dev, non_blocking=nb)
+        le_t = torch.from_numpy(le_np[r0:r1]).to(dev, non_blocking=nb)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            lg, _, _ = model(pf_t, tf_t, ef_t, pm_t, legal_edges=le_t, compute_frac=False)
+        lg = lg.float().view(c_games, k_views, max_n, max_n + 1)
+        le_g = le_t.view(c_games, k_views, max_n, max_n)[:, 0]
+        mk_g = torch.cat([torch.ones((c_games, max_n, 1), dtype=torch.bool, device=dev), le_g], dim=-1)
+        lg = lg.masked_fill(~mk_g.unsqueeze(1), -1e9)
+        if decoupled_logit_tta and getattr(model, "arch_version", 1) >= 2:
+            lp_all = F.log_softmax(lg, dim=-1)
+            lp_h = lp_all[..., 0]
+            has_l = le_g.any(dim=-1)
+            safe_l = le_g | (~has_l.unsqueeze(-1))
+            lp_l = torch.logsumexp(lp_all[..., 1:].masked_fill(~safe_l.unsqueeze(1), -1e9), dim=-1)
+            mean_p_l = torch.where(has_l, torch.sigmoid((lp_l - lp_h).clamp(-15.0, 15.0).mean(dim=1)), torch.zeros_like(has_l, dtype=torch.float32))
+            cond_tgt = (lp_all[..., 1:] - lp_l.unsqueeze(-1)).masked_fill(~safe_l.unsqueeze(1), -1e9)
+            mean_p_t = F.softmax(cond_tgt.mean(dim=1).masked_fill(~safe_l, -1e9), dim=-1).masked_fill(~le_g, 0.0)
+            pr_np = torch.cat([(1.0 - mean_p_l).unsqueeze(-1), mean_p_l.unsqueeze(-1) * mean_p_t], dim=-1).cpu().numpy()
+        else:
+            pr_np = F.softmax(lg, dim=-1).mean(dim=1).cpu().numpy()
+
+        for local_i in range(c_games):
+            orig_pos = active[g0 + local_i]
+            e = encs[orig_pos]
+            n_p = len(e.planet_ids)
+            pr = pr_np[local_i, :n_p, : n_p + 1]
+            act_cls = np.zeros((MAX_PLANETS,), dtype=np.int64)
+            exp_set = set(e.expiring_comet_indices)
+            for i_p in range(n_p):
+                if not e.owned_mask[i_p] or not np.any(e.legal_edges[i_p]):
+                    continue
+                if (1.0 - float(pr[i_p, 0])) >= launch_threshold or (i_p in exp_set):
+                    act_cls[i_p] = 1 + int(np.argmax(pr[i_p, 1 : n_p + 1]))
+            moves_out[orig_pos] = _decode_sampled_actions(
+                e, act_cls, np.ones((n_p, n_p), dtype=np.float32), force_all_in=force_all_in
+            )
+    return moves_out
+
+
+def _eval_batch_gpu_2p(
+    policy: PlanetTimelineTransformer,
+    opp_model: Optional[PlanetTimelineTransformer],
+    *,
+    tag: str,
+    seed_seat_list: Sequence[Tuple[int, int]],
+    max_steps: int,
+    force_all_in: bool,
+    launch_threshold: float,
+    decoupled_logit_tta: bool,
+    hober_opp: Optional[Any] = None,
+    hober_tta: bool = True,
+    amp_bf16: bool = False,
+    eval_batch: int = 64,
+) -> List[Tuple[str, int, float, float]]:
+    """Run deterministic 8x D4 TTA 2P validation games in lockstep batches on GPU/CPU."""
+    policy.eval()
+    if opp_model is not None:
+        opp_model.eval()
+    hero_fv = int(getattr(policy, "feature_version", 1))
+    opp_fv = int(getattr(opp_model, "feature_version", 1)) if opp_model is not None else 2
+    out: List[Tuple[str, int, float, float]] = []
+    bs = max(1, int(eval_batch))
+    for b0 in range(0, len(seed_seat_list), bs):
+        chunk = seed_seat_list[b0 : b0 + bs]
+        m = len(chunk)
+        sims = [FastOrbitSim.from_seed(seed=s, num_agents=2, max_steps=max_steps) for s, _ in chunk]
+        slots = [sl for _, sl in chunk]
+        done = [s.done for s in sims]
+        while not all(done):
+            active = [i for i in range(m) if not done[i]]
+            h_encs: List[EncodedPlanetState] = []
+            o_encs: List[EncodedPlanetState] = []
+            shs: List[Dict[str, Any]] = []
+            for idx in active:
+                sim = sims[idx]
+                obs0 = sim.to_observation(player=0)
+                sh = build_shared_planet_physics(obs0, max_speed=sim.ship_speed)
+                hp = slots[idx]
+                h_encs.append(extract_planet_features(obs0, player=hp, max_speed=sim.ship_speed, feature_version=hero_fv, shared_physics=sh))
+                o_encs.append(extract_planet_features(obs0, player=1 - hp, max_speed=sim.ship_speed, feature_version=opp_fv, shared_physics=sh))
+                shs.append(sh)
+            h_moves = _batched_tta_eval_moves(
+                policy,
+                h_encs,
+                launch_threshold=launch_threshold,
+                force_all_in=force_all_in,
+                decoupled_logit_tta=decoupled_logit_tta,
+                use_d4_tta=True,
+                amp_bf16=amp_bf16,
+            )
+            if hober_opp is not None:
+                o_moves = hober_opp.act_batch(
+                    o_encs,
+                    shs,
+                    rotation_tta=hober_tta,
+                    launch_threshold=0.53,
+                    temperature=0.0,
+                )
+            else:
+                assert opp_model is not None
+                o_moves = _batched_tta_eval_moves(
+                    opp_model,
+                    o_encs,
+                    launch_threshold=launch_threshold,
+                    force_all_in=force_all_in,
+                    decoupled_logit_tta=decoupled_logit_tta,
+                    use_d4_tta=True,
+                    amp_bf16=amp_bf16,
+                )
+            for pos, idx in enumerate(active):
+                hp = slots[idx]
+                acts = [[], []]
+                acts[hp] = h_moves[pos]
+                acts[1 - hp] = o_moves[pos]
+                sims[idx].step(acts)
+                if sims[idx].done:
+                    done[idx] = True
+        for i in range(m):
+            w = sims[i].winner()
+            hp = slots[i]
+            won = 1.0 if w == hp else (0.5 if w < 0 else 0.0)
+            rk = 1.0 if w == hp else (1.5 if w < 0 else 2.0)
+            out.append((tag, 2, won, rk))
+    return out
+
+
 def _eval_vs_anchors_parallel(
     *,
     cpu_policy: PlanetTimelineTransformer,
@@ -1385,11 +1591,62 @@ def _eval_vs_anchors_parallel(
     hober_eval_pairs: int = 0,
     hober_eval_seed_base: int = 500,
     decoupled_logit_tta: bool = False,
+    gpu_eval_policy: Optional[PlanetTimelineTransformer] = None,
+    gpu_eval_anchors: Optional[Sequence[Tuple[str, str, Optional[PlanetTimelineTransformer]]]] = None,
+    gpu_hober: Optional[Any] = None,
+    amp_bf16: bool = False,
+    eval_batch: int = 64,
 ) -> Dict[str, Any]:
     """Run paired-seed deterministic 2P (and optional 4P + live `#2 Hober`) validation."""
     results: List[Tuple[str, int, float, float]] = []
     want_hober = hober_eval_pairs > 0
-    if pool_exec is not None and policy_path is not None:
+    if gpu_eval_policy is not None:
+        gpu_anchors = gpu_eval_anchors if gpu_eval_anchors is not None else eval_anchors
+        for a_idx, (tag, _, opp_m) in enumerate(gpu_anchors):
+            assert opp_m is not None
+            ss = [(seed_base + a_idx * 100 + g, seat) for g in range(eval_pairs) for seat in (0, 1)]
+            results.extend(
+                _eval_batch_gpu_2p(
+                    gpu_eval_policy,
+                    opp_m,
+                    tag=tag,
+                    seed_seat_list=ss,
+                    max_steps=max_steps,
+                    force_all_in=force_all_in,
+                    launch_threshold=launch_threshold,
+                    decoupled_logit_tta=decoupled_logit_tta,
+                    amp_bf16=amp_bf16,
+                    eval_batch=eval_batch,
+                )
+            )
+        if want_hober:
+            hober_dev = gpu_hober if gpu_hober is not None else _get_worker_hober(prefer_gpu=(next(gpu_eval_policy.parameters()).device.type == "cuda"))
+            ss_h = [(hober_eval_seed_base + g, seat) for g in range(hober_eval_pairs) for seat in (0, 1)]
+            results.extend(
+                _eval_batch_gpu_2p(
+                    gpu_eval_policy,
+                    None,
+                    tag="hober",
+                    seed_seat_list=ss_h,
+                    max_steps=max(360, max_steps),
+                    force_all_in=force_all_in,
+                    launch_threshold=launch_threshold,
+                    decoupled_logit_tta=decoupled_logit_tta,
+                    hober_opp=hober_dev,
+                    hober_tta=True,
+                    amp_bf16=amp_bf16,
+                    eval_batch=eval_batch,
+                )
+            )
+        if not two_player_only and eval_anchors:
+            tag0, _, opp_m0 = eval_anchors[0]
+            assert opp_m0 is not None
+            for g in range(4):
+                w, rk = _play_deterministic_eval_game(
+                    cpu_policy, opp_m0, num_players=4, seed=seed_base + 500 + g, hero_slot=g % 4, max_steps=max_steps, force_all_in=force_all_in, launch_threshold=launch_threshold
+                )
+                results.append((tag0, 4, w, rk))
+    elif pool_exec is not None and policy_path is not None:
         tasks = []
         for a_idx, (tag, opp_path, _) in enumerate(eval_anchors):
             for g in range(eval_pairs):
@@ -1540,6 +1797,110 @@ def _decoupled_factorized_kl(
     return total_kl, launch_kl, tgt_kl
 
 
+def compute_grpo_advantages(
+    rollout: Dict[str, np.ndarray],
+    valid_cnts: np.ndarray,
+    *,
+    grpo_episode_balance: bool = False,
+    grpo_mask_common_prefix: bool = False,
+    value_focus_alpha: float = 0.0,
+    midgame_adv_weight: float = 1.0,
+) -> np.ndarray:
+    """Compute counterfactual same-seed GRPO advantages with optional Dr. GRPO balancing,
+    common-prefix fork masking, value-uncertainty focusing, and midgame weighting.
+    """
+    n = len(rollout["returns"])
+    group_ids = rollout["group_id"]
+    term_rews = rollout["term_rew"].astype(np.float64)
+    ep_ids = rollout.get("ep_id")
+    step_ticks = rollout.get("step_ticks")
+    action_cls = rollout.get("action_cls")
+    adv = np.zeros((n,), dtype=np.float32)
+
+    for gid in np.unique(group_ids):
+        if gid < 0:
+            continue
+        g_mask = group_ids == gid
+        g_r = term_rews[g_mask]
+        if float(g_r.max() - g_r.min()) < 1e-4:
+            continue  # All K won or all K lost -> zero noisy gradient
+
+        if grpo_episode_balance and ep_ids is not None and len(ep_ids) == n:
+            g_indices = np.flatnonzero(g_mask)
+            g_eps = ep_ids[g_indices]
+            unique_eps = np.unique(g_eps)
+            if len(unique_eps) < 2:
+                continue
+            ep_masks = [g_indices[g_eps == e] for e in unique_eps]
+            ep_r = np.asarray([float(term_rews[idx_e[0]]) for idx_e in ep_masks], dtype=np.float64)
+            if float(ep_r.max() - ep_r.min()) < 1e-4:
+                continue
+            mean_r = float(ep_r.mean())
+            std_r = float(np.sqrt(max(float(ep_r.var()), 1e-6)))
+            ep_adv = np.clip((ep_r - mean_r) / (std_r + 1e-6), -2.5, 2.5)
+            ep_adv = ep_adv - float(ep_adv.mean())
+
+            ep_decs = np.asarray([max(1.0, float(valid_cnts[idx_e].sum())) for idx_e in ep_masks], dtype=np.float64)
+            mean_dec = float(ep_decs.mean())
+            for k_e, idx_e in enumerate(ep_masks):
+                # Dr. GRPO per-episode decision-count balance so short KOs and long grinds weigh equally
+                ep_scale = float(np.clip(mean_dec / ep_decs[k_e], 0.35, 2.5))
+                adv[idx_e] = float(ep_adv[k_e] * ep_scale)
+        else:
+            g_w = valid_cnts[g_mask]
+            w_sum = float(g_w.sum())
+            if w_sum <= 0.0:
+                continue
+            mean_r = float((g_r * g_w).sum() / w_sum)
+            var_r = float((((g_r - mean_r) ** 2) * g_w).sum() / w_sum)
+            std_r = float(np.sqrt(max(var_r, 1e-6)))
+            g_adv = np.clip((g_r - mean_r) / (std_r + 1e-6), -2.5, 2.5)
+            g_adv = g_adv - float((g_adv * g_w).sum() / w_sum)
+            adv[g_mask] = g_adv.astype(np.float32)
+
+        if (
+            grpo_mask_common_prefix
+            and ep_ids is not None
+            and step_ticks is not None
+            and action_cls is not None
+            and len(ep_ids) == n
+        ):
+            g_indices = np.flatnonzero(g_mask)
+            g_eps = ep_ids[g_indices]
+            unique_eps = np.unique(g_eps)
+            if len(unique_eps) >= 2:
+                ep_tick_maps: List[Dict[int, int]] = []
+                for e in unique_eps:
+                    idx_e = g_indices[g_eps == e]
+                    ep_tick_maps.append({int(step_ticks[i]): int(i) for i in idx_e})
+                common_ticks = sorted(set.intersection(*(set(m.keys()) for m in ep_tick_maps)))
+                for tk in common_ticks:
+                    ref_act = action_cls[ep_tick_maps[0][tk]]
+                    if all(np.array_equal(action_cls[m[tk]], ref_act) for m in ep_tick_maps[1:]):
+                        for m in ep_tick_maps:
+                            adv[m[tk]] = 0.0
+                    else:
+                        break
+
+    if value_focus_alpha > 0.0 and ("ref_vals" in rollout) and len(rollout["ref_vals"]) == n:
+        v_ref = np.clip(rollout["ref_vals"].astype(np.float64), -1.0, 1.0)
+        w_val = np.clip(1.0 - float(value_focus_alpha) * (v_ref * v_ref), 0.15, 1.0).astype(np.float32)
+        active_m = np.abs(adv) > 1e-6
+        norm_denom = float(w_val[active_m].mean()) if np.any(active_m) else float(w_val.mean())
+        w_val = w_val / max(1e-6, norm_denom)
+        adv = adv * w_val
+
+    if step_ticks is not None and midgame_adv_weight != 1.0:
+        mid_mask = (step_ticks >= 25) & (step_ticks <= 75)
+        w = np.where(mid_mask, float(midgame_adv_weight), 1.0).astype(np.float32)
+        active_m = np.abs(adv) > 1e-6
+        norm_denom = float(w[active_m].mean()) if np.any(active_m) else float(w.mean())
+        w = w / max(1e-6, norm_denom)
+        adv = adv * w
+
+    return adv
+
+
 def ppo_update(
     policy: PlanetTimelineTransformer,
     anchor: PlanetTimelineTransformer,
@@ -1566,6 +1927,9 @@ def ppo_update(
     exact_factorized_ppo: bool = False,
     target_kl_weight: float = 0.0,
     use_group_grpo: bool = False,
+    grpo_episode_balance: bool = False,
+    grpo_mask_common_prefix: bool = False,
+    value_focus_alpha: float = 0.0,
     temperature: float = 0.75,
     target_temperature: float = 0.30,
     launch_threshold: float = 0.50,
@@ -1602,26 +1966,14 @@ def ppo_update(
         return np.clip((g_adv - g_adv.mean()) / (g_adv.std() + 1e-6), -2.5, 2.5).astype(np.float32)
 
     if use_group_grpo and ("group_id" in rollout) and ("term_rew" in rollout):
-        group_ids = rollout["group_id"]
-        term_rews = rollout["term_rew"].astype(np.float64)
-        adv = np.zeros((n,), dtype=np.float32)
-        for gid in np.unique(group_ids):
-            if gid < 0:
-                continue
-            g_mask = group_ids == gid
-            g_r = term_rews[g_mask]
-            if float(g_r.max() - g_r.min()) < 1e-4:
-                continue  # All K won or all K lost -> zero noisy gradient
-            g_w = valid_cnts[g_mask]
-            w_sum = float(g_w.sum())
-            if w_sum <= 0.0:
-                continue
-            mean_r = float((g_r * g_w).sum() / w_sum)
-            var_r = float((((g_r - mean_r) ** 2) * g_w).sum() / w_sum)
-            std_r = float(np.sqrt(max(var_r, 1e-6)))
-            g_adv = np.clip((g_r - mean_r) / (std_r + 1e-6), -2.5, 2.5)
-            g_adv = g_adv - float((g_adv * g_w).sum() / w_sum)
-            adv[g_mask] = g_adv.astype(np.float32)
+        adv = compute_grpo_advantages(
+            rollout,
+            valid_cnts,
+            grpo_episode_balance=grpo_episode_balance,
+            grpo_mask_common_prefix=grpo_mask_common_prefix,
+            value_focus_alpha=value_focus_alpha,
+            midgame_adv_weight=midgame_adv_weight,
+        )
     else:
         is_hober_arr = rollout.get("is_hober")
         if (
@@ -1636,12 +1988,17 @@ def ppo_update(
                 adv[grp] = _norm_adv_planet_weighted(adv[grp], valid_cnts[grp])
         else:
             adv = _norm_adv_planet_weighted(adv, valid_cnts)
-    step_ticks = rollout.get("step_ticks")
-    if step_ticks is not None and midgame_adv_weight != 1.0:
-        mid_mask = (step_ticks >= 25) & (step_ticks <= 75)
-        w = np.where(mid_mask, float(midgame_adv_weight), 1.0).astype(np.float32)
-        w /= max(1e-6, float(w.mean()))
-        adv = adv * w
+        if value_focus_alpha > 0.0 and ("ref_vals" in rollout) and len(rollout["ref_vals"]) == n:
+            v_ref = np.clip(rollout["ref_vals"].astype(np.float64), -1.0, 1.0)
+            w_val = np.clip(1.0 - float(value_focus_alpha) * (v_ref * v_ref), 0.15, 1.0).astype(np.float32)
+            w_val = w_val / max(1e-6, float(w_val.mean()))
+            adv = adv * w_val
+        step_ticks = rollout.get("step_ticks")
+        if step_ticks is not None and midgame_adv_weight != 1.0:
+            mid_mask = (step_ticks >= 25) & (step_ticks <= 75)
+            w = np.where(mid_mask, float(midgame_adv_weight), 1.0).astype(np.float32)
+            w /= max(1e-6, float(w.mean()))
+            adv = adv * w
 
     train_dev = device if device is not None else next(policy.parameters()).device
     is_dml_dev = bool(use_dml or (train_dev.type == "privateuseone"))
@@ -2012,6 +2369,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hober-eval-pairs", type=int, default=0, help="Paired-seed games vs exact TTA=1 #2 Hober Malloc in each eval gate.")
     parser.add_argument("--hober-eval-seed-base", type=int, default=500, help="Starting map seed for in-loop #2 Hober eval gate (use non-lockbox seeds, e.g. 25000).")
     parser.add_argument("--amp-bf16", action="store_true", help="Enable CUDA bfloat16 autocast on Transformer forward passes (Blackwell/Ampere/Ada speedup).")
+    parser.add_argument("--gpu-rollouts", action="store_true", help="Run lockstep batched rollouts and 8x D4 in-loop eval in-process on --device (eliminates ~94% CPU inference bottleneck and 1-step async lag).")
+    parser.add_argument("--eval-batch", type=int, default=64, help="Lockstep batch size for --gpu-rollouts in-loop eval.")
+    parser.add_argument("--grpo-episode-balance", action="store_true", help="Dr. GRPO episode-level group normalization + per-episode decision-count balancing.")
+    parser.add_argument("--grpo-mask-common-prefix", action="store_true", help="Zero policy advantage on identical opening prefix ticks within each GRPO group (keeps KL/aux anchoring).")
+    parser.add_argument("--value-focus-alpha", type=float, default=0.0, help="Downweight already-decided turns via max(0.15, 1 - alpha * V(s)^2) (e.g. 0.75).")
     parser.add_argument("--keep-init-on-no-improve", action="store_true", help="Write --init weights to --out if no iteration beats Baseline EVAL (prevents silent ungated regression promotion).")
     parser.add_argument("--patience", type=int, default=0, help="Early-stop after N consecutive eval gates without a new *BEST* (0=off).")
     parser.add_argument("--value-warmup-iters", type=int, default=0, help="Warm up only val_attn/val_head for first N iters (eliminates value-head trunk shock).")
@@ -2126,9 +2488,37 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     dev_tag = "dml" if use_dml else str(train_dev)
+    use_gpu_rollouts = bool(args.gpu_rollouts)
+    gpu_hober = None
+    gpu_pool_models: Dict[str, PlanetTimelineTransformer] = {}
+    gpu_eval_anchors: Optional[List[Tuple[str, str, Optional[PlanetTimelineTransformer]]]] = None
+    if use_gpu_rollouts:
+        if args.hober_share > 0.0 or args.hober_eval_pairs > 0:
+            gpu_hober = _get_worker_hober(prefer_gpu=(train_dev.type == "cuda"))
+        for _, p_str, m_cpu in pinned_pool:
+            m_dev = copy.deepcopy(m_cpu).to(train_dev).eval()
+            for p_par in m_dev.parameters():
+                p_par.requires_grad_(False)
+            gpu_pool_models[p_str] = m_dev
+        gpu_eval_anchors = []
+        for tag, e_str, m_cpu in eval_anchors:
+            m_dev = gpu_pool_models.get(e_str)
+            if m_dev is None and m_cpu is not None:
+                m_dev = copy.deepcopy(m_cpu).to(train_dev).eval()
+                for p_par in m_dev.parameters():
+                    p_par.requires_grad_(False)
+            gpu_eval_anchors.append((tag, e_str, m_dev))
+
     hober_tag = (
-        f" hober={args.hober_share:.2f}(tta={int(args.hober_tta)},T={args.hober_temperature:.2f},ev={args.hober_eval_pairs}p)"
+        f" hober={args.hober_share:.2f}(tta={int(args.hober_tta)},T={args.hober_temperature:.2f},ev={args.hober_eval_pairs}p"
+        + (f",dev={getattr(gpu_hober, 'backend_platform', 'cpu')}" if gpu_hober is not None else "")
+        + ")"
         if (args.hober_share > 0.0 or args.hober_eval_pairs > 0)
+        else ""
+    )
+    grpo_v3_tag = (
+        f" grpo_v3(ep_bal={int(args.grpo_episode_balance)},pref={int(args.grpo_mask_common_prefix)},v_alpha={args.value_focus_alpha:.2f})"
+        if (args.grpo_episode_balance or args.grpo_mask_common_prefix or args.value_focus_alpha > 0.0)
         else ""
     )
     grpo_k = max(1, int(args.grpo_k))
@@ -2140,10 +2530,10 @@ def main(argv: list[str] | None = None) -> int:
             if use_paired
             else f"eps/iter={args.episodes_per_iter}"
         )
-        + f" workers={args.workers} rbatch={args.rollout_batch} async={args.async_rollout} | lr={args.lr} clip={args.clip_eps} kl={args.kl_coef} akl={args.anchor_kl_coef} "
+        + f" workers={args.workers} rbatch={args.rollout_batch} gpu_roll={use_gpu_rollouts} async={args.async_rollout and (not use_gpu_rollouts)} | lr={args.lr} clip={args.clip_eps} kl={args.kl_coef} akl={args.anchor_kl_coef} "
         f"ema={args.teacher_ema} aux={args.aux_coef} shaping={args.shaping_coef} gamma={args.gamma} lam={args.gae_lambda} T={args.temperature} "
         f"oppT={args.opp_temperature} max_t={args.max_steps} all_in={args.force_all_in} 2p_only={args.two_player_only} "
-        f"freeze_v={int(args.freeze_value_head)} mid_adv={args.midgame_adv_weight}{hober_tag}",
+        f"freeze_v={int(args.freeze_value_head)} mid_adv={args.midgame_adv_weight}{hober_tag}{grpo_v3_tag}",
         flush=True,
     )
 
@@ -2156,7 +2546,7 @@ def main(argv: list[str] | None = None) -> int:
     pool_exec: Optional[ProcessPoolExecutor] = None
 
     try:
-        if args.workers > 1:
+        if args.workers > 1 and (not use_gpu_rollouts):
             tmp_dir_ctx = tempfile.TemporaryDirectory(prefix="ow_gen10_ppo_")
             pool_exec = ProcessPoolExecutor(max_workers=args.workers, mp_context=mp.get_context("spawn"))
 
@@ -2197,6 +2587,75 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             _, opp_path, opp_model = random.choice(active_pool_arg)
                     pair_specs.append((n_pl, opp_kind, map_seed, opp_path, opp_model))
+
+                can_gpu_batch = (
+                    use_gpu_rollouts
+                    and all(n_pl == 2 and ok in ("pool", "hober") for n_pl, ok, _, _, _ in pair_specs)
+                )
+                if can_gpu_batch:
+                    policy.eval()
+                    by_opp_gpu: Dict[Tuple[str, int], Tuple[Optional[PlanetTimelineTransformer], bool, List[Tuple[int, ...]]]] = {}
+                    for g_idx, (_, _, map_seed, opp_path, opp_m) in enumerate(pair_specs):
+                        is_h = opp_path == _HOBER_SENTINEL
+                        if is_h:
+                            okey = ("hober", 0)
+                            opp_dev_m = None
+                        else:
+                            if opp_path and opp_path in gpu_pool_models:
+                                opp_dev_m = gpu_pool_models[opp_path]
+                            elif opp_m is not None:
+                                opp_dev_m = opp_m
+                            else:
+                                opp_dev_m = policy
+                            okey = ("pt", id(opp_dev_m))
+                        entry = by_opp_gpu.get(okey)
+                        if entry is None:
+                            entry = (opp_dev_m, is_h, [])
+                            by_opp_gpu[okey] = entry
+                        if grpo_k > 1:
+                            seat = g_idx % 2
+                            gid = it_idx * 1000 + g_idx
+                            for r_idx in range(grpo_k):
+                                rseed = map_seed * 1009 + r_idx * 97 + seat * 13 + it_idx * 7919
+                                entry[2].append((map_seed, seat, gid, rseed))
+                        else:
+                            r0 = map_seed * 1009 + it_idx * 7919
+                            r1 = map_seed * 1009 + 13 + it_idx * 7919
+                            entry[2].extend([(map_seed, 0, -1, r0), (map_seed, 1, -1, r1)])
+
+                    gpu_chunk = max(grpo_k if grpo_k > 1 else 2, int(args.rollout_batch))
+                    if grpo_k > 1:
+                        gpu_chunk = max(grpo_k, (gpu_chunk // grpo_k) * grpo_k)
+                    direct_gpu_res: List[Tuple[Dict[str, np.ndarray], Dict[str, float]]] = []
+                    for opp_dev_m, is_h, sp_list in by_opp_gpu.values():
+                        for s_i in range(0, len(sp_list), gpu_chunk):
+                            chunk = sp_list[s_i : s_i + gpu_chunk]
+                            direct_gpu_res.extend(
+                                collect_episodes_batched_2p(
+                                    policy,
+                                    None if is_h else opp_dev_m,
+                                    specs=chunk,
+                                    temperature=args.temperature,
+                                    max_steps=args.max_steps,
+                                    gamma=args.gamma,
+                                    gae_lambda=args.gae_lambda,
+                                    shaping_coef=args.shaping_coef,
+                                    early_reset=True,
+                                    force_all_in=args.force_all_in,
+                                    rollout_d4=True,
+                                    opp_temperature=args.opp_temperature,
+                                    hober_opp=gpu_hober if is_h else None,
+                                    hober_tta=args.hober_tta,
+                                    hober_temperature=args.hober_temperature,
+                                    launch_threshold=args.launch_threshold,
+                                    factorized_sample=args.factorized_sample,
+                                    target_temperature=args.target_temperature,
+                                    exact_factorized_ppo=args.exact_factorized_ppo,
+                                    infer_device=train_dev,
+                                    amp_bf16=args.amp_bf16,
+                                )
+                            )
+                    return ("direct", direct_gpu_res)
 
                 can_batch = (
                     pool_exec is not None
@@ -2389,6 +2848,11 @@ def main(argv: list[str] | None = None) -> int:
             hober_eval_pairs=args.hober_eval_pairs,
             hober_eval_seed_base=args.hober_eval_seed_base,
             decoupled_logit_tta=args.decoupled_logit_tta,
+            gpu_eval_policy=policy if use_gpu_rollouts else None,
+            gpu_eval_anchors=gpu_eval_anchors,
+            gpu_hober=gpu_hober,
+            amp_bf16=args.amp_bf16,
+            eval_batch=args.eval_batch,
         )
         best_eval_score = ev0["eval_score"]
         tag_str0 = " ".join(f"{t}={100*v:.1f}%" for t, v in ev0["per_tag_2p"].items())
@@ -2457,9 +2921,9 @@ def main(argv: list[str] | None = None) -> int:
             keys = list(batches[0].keys())
             rollout = {k: np.concatenate([b[k] for b in batches], axis=0) for k in keys}
 
-            # Async pipelining: overlap CPU rollouts for iter it+1 with RX 6950 XT GPU update for iter it
+            # Async pipelining: overlap CPU rollouts for iter it+1 with GPU update for iter it (CPU-worker mode only)
             will_eval = (it % args.eval_every == 0) or (it == args.iterations)
-            if args.async_rollout and pool_exec is not None and (it < args.iterations) and (not will_eval):
+            if args.async_rollout and (not use_gpu_rollouts) and pool_exec is not None and (it < args.iterations) and (not will_eval):
                 pol_p_next = _save_cur_policy(it + 1)
                 pending_rollout = _submit_rollout(it + 1, pol_p_next, it + 1, active_pool)
 
@@ -2490,6 +2954,9 @@ def main(argv: list[str] | None = None) -> int:
                 exact_factorized_ppo=bool(args.exact_factorized_ppo and args.factorized_sample),
                 target_kl_weight=args.target_kl_weight,
                 use_group_grpo=(grpo_k > 1),
+                grpo_episode_balance=args.grpo_episode_balance,
+                grpo_mask_common_prefix=args.grpo_mask_common_prefix,
+                value_focus_alpha=args.value_focus_alpha,
                 temperature=args.temperature,
                 target_temperature=args.target_temperature,
                 launch_threshold=args.launch_threshold,
@@ -2513,6 +2980,8 @@ def main(argv: list[str] | None = None) -> int:
 
             if (not is_val_warmup) and (it % 3 == 0):
                 snap_copy = copy.deepcopy(cpu_policy).eval()
+                if use_gpu_rollouts:
+                    snap_copy = snap_copy.to(train_dev).eval()
                 for p in snap_copy.parameters():
                     p.requires_grad_(False)
                 snap_path_str = ""
@@ -2544,6 +3013,11 @@ def main(argv: list[str] | None = None) -> int:
                     hober_eval_pairs=args.hober_eval_pairs,
                     hober_eval_seed_base=args.hober_eval_seed_base,
                     decoupled_logit_tta=args.decoupled_logit_tta,
+                    gpu_eval_policy=policy if use_gpu_rollouts else None,
+                    gpu_eval_anchors=gpu_eval_anchors,
+                    gpu_hober=gpu_hober,
+                    amp_bf16=args.amp_bf16,
+                    eval_batch=args.eval_batch,
                 )
                 tag_str = " ".join(f"{t}={100*v:.1f}%" for t, v in ev["per_tag_2p"].items())
                 if args.two_player_only:
