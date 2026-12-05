@@ -77,6 +77,52 @@ def _compute_ships_for_capture(
     return compute_ships_for_capture(shared_physics, player, max_timesteps=max_timesteps)
 
 
+def build_hober_lightweight_state(
+    shared_physics: Dict[str, Any],
+    player: int,
+) -> EncodedPlanetState:
+    """Build a minimal EncodedPlanetState for Hober directly from ``shared_physics`` (skips PT NN tensors)."""
+    n = int(shared_physics["n"])
+    pown = shared_physics["pown"]
+    pships = shared_physics["pships"]
+    is_comet_arr = shared_physics["is_comet_arr"]
+    planet_ids = shared_physics["planet_ids"]
+    comet_lookup = shared_physics["comet_lookup"]
+    owned_mask = (pown == player) & (pships > 0)
+    expiring_comet_indices: List[int] = []
+    if n > 0 and np.any(is_comet_arr):
+        for i in np.flatnonzero(is_comet_arr):
+            pid = planet_ids[i]
+            if pid in comet_lookup:
+                cpath, cidx = comet_lookup[pid]
+                rem = max(0, len(cpath) - 1 - cidx)
+                if pown[i] == player and pships[i] > 0 and rem <= 1:
+                    expiring_comet_indices.append(int(i))
+    legal_edges = shared_physics["valid_route"] & owned_mask[:, None]
+    return EncodedPlanetState(
+        planet_feats=np.zeros((0, 0), dtype=np.float32),
+        timeline_feats=np.zeros((0, 0, 0), dtype=np.float32),
+        edge_feats=np.zeros((0, 0, 0), dtype=np.float32),
+        legal_edges=legal_edges,
+        owned_mask=owned_mask,
+        planet_ids=planet_ids,
+        id_to_idx=shared_physics["id_to_idx"],
+        expiring_comet_indices=expiring_comet_indices,
+        planet_rows=shared_physics["planets"],
+        tracks=shared_physics["tracks"],
+        initial_by_id=shared_physics["initial_by_id"],
+        comet_lookup=comet_lookup,
+        current_step=int(shared_physics["step"]),
+        angular_velocity=float(shared_physics["ang_vel"]),
+        player=int(player),
+        arrivals=shared_physics["arrivals"],
+        futures=[],
+        tr_x=shared_physics["tr_x"],
+        tr_y=shared_physics["tr_y"],
+        planet_radii=shared_physics["pr"],
+    )
+
+
 def build_hober_inputs_fast(
     enc: EncodedPlanetState,
     shared_physics: Dict[str, Any],
@@ -174,10 +220,11 @@ class FastHoberSparringModel:
             sys.path.insert(0, str(HOBER_DIR))
         if prefer_gpu:
             os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+            os.environ.setdefault("XLA_CLIENT_MEM_FRACTION", "0.25")
             os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.25")
-            # Empty string tells JAX to auto-select CUDA if a GPU jaxlib is available and
-            # cleanly fall back to CPU otherwise, while preventing policy_server.py's
-            # setdefault("...", "cpu") from pinning CPU.
+            # Prevent policy_server.configure_jax_env() from injecting CPU-only XLA_FLAGS
+            # (which include bare intra_op_parallelism_threads=1) or pinning CPU.
+            os.environ.setdefault("XLA_FLAGS", "")
             if os.environ.get("JAX_PLATFORMS", "").lower() != "cpu":
                 os.environ["JAX_PLATFORMS"] = ""
             if os.environ.get("JAX_PLATFORM_NAME", "").lower() != "cpu":
@@ -195,6 +242,16 @@ class FastHoberSparringModel:
         self.params = load_params(Path(model_path))
         devs = self._jax.devices()
         self.backend_platform = str(devs[0].platform) if devs else "cpu"
+
+    def warmup_smoke(self) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+        """Run a tiny B=1, N=32 forward pass to verify JAX/cuDNN initialization eagerly."""
+        x = np.zeros((1, 32, _MAX_TIMESTEPS, 10), dtype=np.float32)
+        tm = np.ones((1, _MAX_TIMESTEPS), dtype=bool)
+        bm = np.ones((1, 32), dtype=bool)
+        lm = np.ones((1, 32), dtype=bool)
+        tgm = np.eye(32, dtype=bool)[None]
+        ll, tl = self._run_jax_batch(x, tm, bm, lm, tgm)
+        return tuple(ll.shape), tuple(tl.shape)
 
     def _run_jax_batch(
         self,
@@ -368,23 +425,29 @@ class FastHoberSparringModel:
                 forced = i in exp_set
                 p_row = probs[i]
                 if do_sample:
-                    # Tempered sampling around Hober's exact soft distribution for rollout diversity
-                    p_safe = np.clip(p_row.astype(np.float64), 1e-7, 1.0)
-                    lp_s = np.log(p_safe) / float(temperature)
-                    if forced:
-                        lp_s[0] = -1e9
-                    legal_row = np.concatenate([[True], enc.legal_edges[i]])
-                    lp_s = np.where(legal_row, lp_s, -1e9)
-                    lp_s -= lp_s.max()
-                    w = np.where(legal_row, np.exp(lp_s), 0.0)
-                    ws = float(w.sum())
+                    # Threshold-centered factorized sampling (matches launch_threshold=0.53 and
+                    # eliminates coupled multi-target HOLD collapse at low temperatures).
+                    p_l_raw = float(np.clip(1.0 - p_row[0], 1e-6, 1.0 - 1e-6))
+                    l_z = float(np.log(p_l_raw / (1.0 - p_l_raw)))
+                    thr_lgt = float(np.log(max(1e-5, launch_threshold) / max(1e-5, 1.0 - launch_threshold)))
+                    p_l_s = 1.0 if forced else float(1.0 / (1.0 + np.exp(-np.clip((l_z - thr_lgt) / float(temperature), -20.0, 20.0))))
+                    r_u = rng_b.random() if rng_b is not None else np.random.random()
+                    if r_u >= p_l_s:
+                        continue
+                    t_raw = p_row[1 : n + 1].astype(np.float64)
+                    t_lgt = np.where(enc.legal_edges[i], np.log(np.clip(t_raw, 1e-9, 1.0)) / float(temperature), -1e9)
+                    t_lgt -= t_lgt.max()
+                    tw = np.where(enc.legal_edges[i], np.exp(t_lgt), 0.0)
+                    ws = float(tw.sum())
                     if ws <= 0.0:
                         continue
-                    w /= ws
-                    cls = int(np.searchsorted(np.cumsum(w), rng_b.random() if rng_b is not None else np.random.random()))
-                    if cls <= 0 or cls > n:
-                        continue
-                    dst_j = cls - 1
+                    tw /= ws
+                    r_t = rng_b.random() if rng_b is not None else np.random.random()
+                    dst_j = int(np.searchsorted(np.cumsum(tw), r_t))
+                    if dst_j >= n or not enc.legal_edges[i, dst_j]:
+                        dst_j = int(np.argmax(np.where(enc.legal_edges[i], t_raw, -1.0)))
+                        if not enc.legal_edges[i, dst_j]:
+                            continue
                 else:
                     p_launch = 1.0 - float(p_row[0])
                     if (p_launch < launch_threshold) and (not forced):

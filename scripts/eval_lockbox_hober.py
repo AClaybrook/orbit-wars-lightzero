@@ -457,6 +457,12 @@ def _run_batched_eval(
     )
     prefer_gpu = device_str.startswith("cuda")
     hober = _get_worker_hober(prefer_gpu=prefer_gpu) if mode == "2p_hober" else None
+    hober_light_fn = None
+    if hober is not None:
+        from orbit_wars_bot.hober_sparring import build_hober_lightweight_state
+
+        hober_light_fn = build_hober_lightweight_state
+        hober.warmup_smoke()
     opp_pt = (
         _build_pt_agent(
             opp_ckpts,
@@ -503,9 +509,10 @@ def _run_batched_eval(
             dt_per_game_ms = ((time.perf_counter() - t0) * 1000.0) / max(1, len(active))
 
             if hober is not None:
+                assert hober_light_fn is not None
                 opp_encs = [
-                    extract_planet_features(obs, max_speed=spd, feature_version=2, shared_physics=sh)
-                    for obs, sh, spd in zip(opp_obs, sh_list, spds)
+                    hober_light_fn(sh, 1 - cand_slots[idx])
+                    for idx, sh in zip(active, sh_list)
                 ]
                 opp_moves = hober.act_batch(
                     opp_encs,
@@ -597,13 +604,9 @@ def _run_one_game(task: Tuple[Any, ...]) -> Dict[str, Any]:
                 mv = _act_pt_with_shared(cand, obs_pid, shared_phys, sim.ship_speed)
                 latencies_ms.append((time.perf_counter() - t0) * 1000.0)
             elif hober is not None:
-                enc_h = extract_planet_features(
-                    obs_pid,
-                    player=pid,
-                    max_speed=sim.ship_speed,
-                    feature_version=2,
-                    shared_physics=shared_phys,
-                )
+                from orbit_wars_bot.hober_sparring import build_hober_lightweight_state
+
+                enc_h = build_hober_lightweight_state(shared_phys, pid)
                 mv = hober.act_batch(
                     [enc_h],
                     [shared_phys],
@@ -816,6 +819,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     t0 = time.time()
     n_workers = max(1, min(int(args.workers), len(tasks)))
+    if use_batched and device_str == "cuda" and args.mode == "2p_hober":
+        # Verify JAX #2 Hober actually binds to CUDA GPU before running single-process batched eval;
+        # if JAX fell back to CPU, switch to multi-CPU ProcessPoolExecutor instead of 1-thread CPU.
+        try:
+            hm_probe = _get_worker_hober(prefer_gpu=True)
+            hm_probe.warmup_smoke()
+            if hm_probe.backend_platform == "cpu" and n_workers > 1:
+                print(
+                    "[WARN] JAX #2 Hober initialized on CPU during --device cuda Lockbox eval; "
+                    f"falling back to {n_workers} CPU workers.",
+                    flush=True,
+                )
+                use_batched = False
+                device_str = "cpu"
+        except Exception as exc:
+            if n_workers > 1:
+                print(f"[WARN] GPU Hober probe failed ({exc}); falling back to {n_workers} CPU workers.", flush=True)
+                use_batched = False
+                device_str = "cpu"
+            else:
+                raise
     if use_batched:
         rows = _run_batched_eval(
             tasks,
@@ -839,8 +863,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         weights=weights,
         elapsed_sec=elapsed,
     )
+    summary["eval_config"] = {
+        "device": device_str,
+        "amp_bf16": bool(args.amp_bf16 and device_str == "cuda"),
+        "eval_batch": eff_eval_batch if use_batched else 1,
+        "launch_threshold": float(args.launch_threshold),
+        "use_d4_tta": bool(use_d4_tta),
+        "force_all_in": bool(force_all_in),
+        "decoupled_logit": bool(decoupled_logit),
+        "hober_tta": bool(hober_tta),
+    }
 
-    blk_str = " / ".join(f"{int(b['score']) if float(b['score']).is_integer() else b['score']:.0f}" for b in summary["blocks"])
+    blk_str = " / ".join(f"{int(b['score']) if float(b['score']).is_integer() else b['score']}" for b in summary["blocks"])
     seat_str = " ".join(f"{k}={int(v['score']) if float(v['score']).is_integer() else v['score']}/{v['games']}" for k, v in summary["seats"].items())
     elo_str = f" | Elo={summary['anchored_elo']:.1f}" if summary["anchored_elo"] is not None else f" | AvgRank={summary['avg_rank']:.2f}"
     lat = summary["latency_ms"]

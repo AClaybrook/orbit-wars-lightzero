@@ -643,6 +643,7 @@ def _batched_policy_steps(
     for b, e in enumerate(encs):
         n = len(e.planet_ids)
         if n == 0:
+            pm[b, 0] = True
             continue
         kr, fx = k_rots[b], flip_xs[b]
         pf_b = apply_d4_planet_feats(e.planet_feats, k_rot=kr, flip_x=fx) if (kr or fx) else e.planet_feats
@@ -818,9 +819,15 @@ def collect_episodes_batched_2p(
     traj_steps: List[List[int]] = [[] for _ in range(m)]
     traj_pids: List[List[List[int]]] = [[] for _ in range(m)]
     planet_snaps: List[Dict[int, Dict[int, Tuple[int, int]]]] = [{} for _ in range(m)]
-    prev_phis = [float(evaluate_state(sims[i], hero_slots[i])) for i in range(m)]
+    use_shaping = abs(float(shaping_coef)) > 1e-12
+    prev_phis = [float(evaluate_state(sims[i], hero_slots[i])) if use_shaping else 0.0 for i in range(m)]
     early_winners: List[Optional[int]] = [None] * m
     done_flags = [sims[i].done for i in range(m)]
+    hober_light_fn = None
+    if hober_opp is not None:
+        from orbit_wars_bot.hober_sparring import build_hober_lightweight_state
+
+        hober_light_fn = build_hober_lightweight_state
 
     opp_sample = opp_temperature > 1e-4
     opp_temp = opp_temperature if opp_sample else 1.0
@@ -847,9 +854,12 @@ def collect_episodes_batched_2p(
             eh = extract_planet_features(
                 o_sh, player=hp, max_speed=sim.ship_speed, feature_version=hero_fv, shared_physics=sh_phys
             )
-            eo = extract_planet_features(
-                o_sh, player=1 - hp, max_speed=sim.ship_speed, feature_version=opp_fv, shared_physics=sh_phys
-            )
+            if hober_light_fn is not None:
+                eo = hober_light_fn(sh_phys, 1 - hp)
+            else:
+                eo = extract_planet_features(
+                    o_sh, player=1 - hp, max_speed=sim.ship_speed, feature_version=opp_fv, shared_physics=sh_phys
+                )
             h_encs.append(eh)
             o_encs.append(eo)
             active_sh_phys.append(sh_phys)
@@ -935,9 +945,12 @@ def collect_episodes_batched_2p(
             acts[1 - hp] = moves_o
             sim.step(acts)
             if recorded:
-                cur_phi = float(evaluate_state(sim, hp))
-                traj_rews[idx].append(shaping_coef * (gamma * cur_phi - prev_phis[idx]))
-                prev_phis[idx] = cur_phi
+                if use_shaping:
+                    cur_phi = float(evaluate_state(sim, hp))
+                    traj_rews[idx].append(shaping_coef * (gamma * cur_phi - prev_phis[idx]))
+                    prev_phis[idx] = cur_phi
+                else:
+                    traj_rews[idx].append(0.0)
 
             if sim.done:
                 done_flags[idx] = True
@@ -1475,16 +1488,60 @@ def _batched_tta_eval_moves(
             e = encs[orig_pos]
             n_p = len(e.planet_ids)
             pr = pr_np[local_i, :n_p, : n_p + 1]
-            act_cls = np.zeros((MAX_PLANETS,), dtype=np.int64)
             exp_set = set(e.expiring_comet_indices)
+            moves_g: List[List[float]] = []
             for i_p in range(n_p):
                 if not e.owned_mask[i_p] or not np.any(e.legal_edges[i_p]):
                     continue
-                if (1.0 - float(pr[i_p, 0])) >= launch_threshold or (i_p in exp_set):
-                    act_cls[i_p] = 1 + int(np.argmax(pr[i_p, 1 : n_p + 1]))
-            moves_out[orig_pos] = _decode_sampled_actions(
-                e, act_cls, np.ones((n_p, n_p), dtype=np.float32), force_all_in=force_all_in
-            )
+                avail = int(e.planet_rows[i_p][5])
+                if avail <= 0:
+                    continue
+                forced = i_p in exp_set
+                if (1.0 - float(pr[i_p, 0])) < launch_threshold and (not forced):
+                    continue
+                # Masked top-3 blocked-shot fallback matching PlanetTransformerAgent._decode_plan
+                t_scores = np.where(e.legal_edges[i_p], pr[i_p, 1 : n_p + 1], -1.0)
+                order = np.argsort(-t_scores)
+                cand_js: List[int] = []
+                for idx_j in order:
+                    j_int = int(idx_j)
+                    if not e.legal_edges[i_p, j_int]:
+                        break
+                    if cand_js and (not forced) and float(pr[i_p, 1 + j_int]) < 0.05:
+                        break
+                    cand_js.append(j_int)
+                    if len(cand_js) >= 3:
+                        break
+                for dst_j in cand_js:
+                    if HAS_ORBIT_SIM_CPP and e.tr_x is not None and e.tr_y is not None and e.planet_radii is not None:
+                        sol = solve_intercept_cpp(
+                            i_p,
+                            dst_j,
+                            avail,
+                            e.tr_x,
+                            e.tr_y,
+                            e.planet_radii,
+                            max_eta=MAX_ROUTE_ETA + 4,
+                            max_speed=DEFAULT_SHIP_SPEED,
+                        )
+                    else:
+                        sol = solve_intercept(
+                            e.planet_rows[i_p],
+                            e.planet_rows[dst_j],
+                            avail,
+                            e.planet_rows,
+                            e.current_step,
+                            e.angular_velocity,
+                            e.initial_by_id,
+                            comet_lookup=e.comet_lookup,
+                            tracks=e.tracks,
+                            max_eta=MAX_ROUTE_ETA + 4,
+                            max_speed=DEFAULT_SHIP_SPEED,
+                        )
+                    if sol is not None:
+                        moves_g.append([int(e.planet_rows[i_p][0]), float(sol.angle), int(avail)])
+                        break
+            moves_out[orig_pos] = moves_g
     return moves_out
 
 
@@ -1509,6 +1566,11 @@ def _eval_batch_gpu_2p(
         opp_model.eval()
     hero_fv = int(getattr(policy, "feature_version", 1))
     opp_fv = int(getattr(opp_model, "feature_version", 1)) if opp_model is not None else 2
+    hober_light_fn = None
+    if hober_opp is not None:
+        from orbit_wars_bot.hober_sparring import build_hober_lightweight_state
+
+        hober_light_fn = build_hober_lightweight_state
     out: List[Tuple[str, int, float, float]] = []
     bs = max(1, int(eval_batch))
     for b0 in range(0, len(seed_seat_list), bs):
@@ -1528,7 +1590,10 @@ def _eval_batch_gpu_2p(
                 sh = build_shared_planet_physics(obs0, max_speed=sim.ship_speed)
                 hp = slots[idx]
                 h_encs.append(extract_planet_features(obs0, player=hp, max_speed=sim.ship_speed, feature_version=hero_fv, shared_physics=sh))
-                o_encs.append(extract_planet_features(obs0, player=1 - hp, max_speed=sim.ship_speed, feature_version=opp_fv, shared_physics=sh))
+                if hober_light_fn is not None:
+                    o_encs.append(hober_light_fn(sh, 1 - hp))
+                else:
+                    o_encs.append(extract_planet_features(obs0, player=1 - hp, max_speed=sim.ship_speed, feature_version=opp_fv, shared_physics=sh))
                 shs.append(sh)
             h_moves = _batched_tta_eval_moves(
                 policy,
@@ -1720,7 +1785,7 @@ def _eval_vs_anchors_parallel(
     avg_anchors = float(np.mean(anchor_only)) if anchor_only else 0.0
     if want_hober and "hober" in per_tag_wr:
         hober_wr = per_tag_wr["hober"]
-        avg_2p = 0.70 * hober_wr + 0.30 * avg_anchors if anchor_only else hober_wr
+        avg_2p = 0.85 * hober_wr + 0.15 * avg_anchors if anchor_only else hober_wr
     else:
         avg_2p = float(np.mean(list(per_tag_wr.values()))) if per_tag_wr else 0.0
     wr4 = float(np.mean(wr4_list)) if wr4_list else 0.0
@@ -1806,8 +1871,9 @@ def compute_grpo_advantages(
     value_focus_alpha: float = 0.0,
     midgame_adv_weight: float = 1.0,
 ) -> np.ndarray:
-    """Compute counterfactual same-seed GRPO advantages with optional Dr. GRPO balancing,
-    common-prefix fork masking, value-uncertainty focusing, and midgame weighting.
+    """Compute counterfactual same-seed GRPO advantages with exact zero planet-weighted
+    group centering, post-fork common-prefix masking, Dr. GRPO episode balancing,
+    t>=35 value-uncertainty focusing, and midgame weighting.
     """
     n = len(rollout["returns"])
     group_ids = rollout["group_id"]
@@ -1817,6 +1883,55 @@ def compute_grpo_advantages(
     action_cls = rollout.get("action_cls")
     adv = np.zeros((n,), dtype=np.float32)
 
+    # 1. Identify post-fork states FIRST so episode decision counts and centering act on post-fork states.
+    post_fork = np.ones((n,), dtype=bool)
+    if (
+        grpo_mask_common_prefix
+        and ep_ids is not None
+        and step_ticks is not None
+        and action_cls is not None
+        and len(ep_ids) == n
+    ):
+        for gid in np.unique(group_ids):
+            if gid < 0:
+                continue
+            g_indices = np.flatnonzero(group_ids == gid)
+            g_eps = ep_ids[g_indices]
+            unique_eps = np.unique(g_eps)
+            if len(unique_eps) < 2:
+                continue
+            ep_tick_maps: List[Dict[int, int]] = []
+            for e in unique_eps:
+                idx_e = g_indices[g_eps == e]
+                ep_tick_maps.append({int(step_ticks[i]): int(i) for i in idx_e})
+            common_ticks = sorted(set.intersection(*(set(m.keys()) for m in ep_tick_maps)))
+            for tk in common_ticks:
+                ref_act = action_cls[ep_tick_maps[0][tk]]
+                if all(np.array_equal(action_cls[m[tk]], ref_act) for m in ep_tick_maps[1:]):
+                    for m in ep_tick_maps:
+                        post_fork[m[tk]] = False
+                else:
+                    break
+
+    # 2. Compute per-state non-negative importance weight u_t BEFORE episode balancing & centering.
+    u = post_fork.astype(np.float64)
+    if value_focus_alpha > 0.0 and ("ref_vals" in rollout) and len(rollout["ref_vals"]) == n:
+        v_ref = np.clip(rollout["ref_vals"].astype(np.float64), -1.0, 1.0)
+        w_val_raw = np.clip(1.0 - float(value_focus_alpha) * (v_ref * v_ref), 0.10, 1.0)
+        # Gate value-focus to t >= 35 (Gen 24 value head early <40t MSE > 1.0)
+        if step_ticks is not None and len(step_ticks) == n:
+            w_val = np.where(step_ticks >= 35, w_val_raw, 1.0)
+        else:
+            w_val = w_val_raw
+        u = u * w_val
+    if step_ticks is not None and len(step_ticks) == n and midgame_adv_weight != 1.0:
+        w_mid = np.where((step_ticks >= 25) & (step_ticks <= 75), float(midgame_adv_weight), 1.0)
+        u = u * w_mid
+    pos_u = u > 1e-8
+    if np.any(pos_u):
+        u = u / max(1e-6, float(u[pos_u].mean()))
+
+    # 3. Per-group advantage normalization + Dr. GRPO post-fork episode balancing + exact zero planet-weighted mean.
     for gid in np.unique(group_ids):
         if gid < 0:
             continue
@@ -1825,8 +1940,12 @@ def compute_grpo_advantages(
         if float(g_r.max() - g_r.min()) < 1e-4:
             continue  # All K won or all K lost -> zero noisy gradient
 
+        g_indices = np.flatnonzero(g_mask)
+        act_indices = g_indices[u[g_indices] > 1e-8]
+        if len(act_indices) == 0:
+            continue
+
         if grpo_episode_balance and ep_ids is not None and len(ep_ids) == n:
-            g_indices = np.flatnonzero(g_mask)
             g_eps = ep_ids[g_indices]
             unique_eps = np.unique(g_eps)
             if len(unique_eps) < 2:
@@ -1840,63 +1959,41 @@ def compute_grpo_advantages(
             ep_adv = np.clip((ep_r - mean_r) / (std_r + 1e-6), -2.5, 2.5)
             ep_adv = ep_adv - float(ep_adv.mean())
 
-            ep_decs = np.asarray([max(1.0, float(valid_cnts[idx_e].sum())) for idx_e in ep_masks], dtype=np.float64)
-            mean_dec = float(ep_decs.mean())
+            # Balance post-fork effective weighted decisions W_e = sum_{t in e} valid_cnts_t * u_t
+            ep_w_decs = np.asarray(
+                [max(1.0, float((valid_cnts[idx_e] * u[idx_e]).sum())) for idx_e in ep_masks],
+                dtype=np.float64,
+            )
+            mean_w_dec = float(ep_w_decs.mean())
             for k_e, idx_e in enumerate(ep_masks):
-                # Dr. GRPO per-episode decision-count balance so short KOs and long grinds weigh equally
-                ep_scale = float(np.clip(mean_dec / ep_decs[k_e], 0.35, 2.5))
-                adv[idx_e] = float(ep_adv[k_e] * ep_scale)
+                ep_scale = float(np.clip(mean_w_dec / ep_w_decs[k_e], 0.35, 2.5))
+                adv[idx_e] = (ep_adv[k_e] * ep_scale * u[idx_e]).astype(np.float32)
         else:
-            g_w = valid_cnts[g_mask]
+            g_w = valid_cnts[act_indices] * u[act_indices]
             w_sum = float(g_w.sum())
             if w_sum <= 0.0:
                 continue
-            mean_r = float((g_r * g_w).sum() / w_sum)
-            var_r = float((((g_r - mean_r) ** 2) * g_w).sum() / w_sum)
+            g_r_act = term_rews[act_indices]
+            mean_r = float((g_r_act * g_w).sum() / w_sum)
+            var_r = float((((g_r_act - mean_r) ** 2) * g_w).sum() / w_sum)
             std_r = float(np.sqrt(max(var_r, 1e-6)))
-            g_adv = np.clip((g_r - mean_r) / (std_r + 1e-6), -2.5, 2.5)
-            g_adv = g_adv - float((g_adv * g_w).sum() / w_sum)
-            adv[g_mask] = g_adv.astype(np.float32)
+            g_adv = np.clip((g_r_act - mean_r) / (std_r + 1e-6), -2.5, 2.5)
+            adv[act_indices] = (g_adv * u[act_indices]).astype(np.float32)
 
-        if (
-            grpo_mask_common_prefix
-            and ep_ids is not None
-            and step_ticks is not None
-            and action_cls is not None
-            and len(ep_ids) == n
-        ):
-            g_indices = np.flatnonzero(g_mask)
-            g_eps = ep_ids[g_indices]
-            unique_eps = np.unique(g_eps)
-            if len(unique_eps) >= 2:
-                ep_tick_maps: List[Dict[int, int]] = []
-                for e in unique_eps:
-                    idx_e = g_indices[g_eps == e]
-                    ep_tick_maps.append({int(step_ticks[i]): int(i) for i in idx_e})
-                common_ticks = sorted(set.intersection(*(set(m.keys()) for m in ep_tick_maps)))
-                for tk in common_ticks:
-                    ref_act = action_cls[ep_tick_maps[0][tk]]
-                    if all(np.array_equal(action_cls[m[tk]], ref_act) for m in ep_tick_maps[1:]):
-                        for m in ep_tick_maps:
-                            adv[m[tk]] = 0.0
-                    else:
-                        break
-
-    if value_focus_alpha > 0.0 and ("ref_vals" in rollout) and len(rollout["ref_vals"]) == n:
-        v_ref = np.clip(rollout["ref_vals"].astype(np.float64), -1.0, 1.0)
-        w_val = np.clip(1.0 - float(value_focus_alpha) * (v_ref * v_ref), 0.15, 1.0).astype(np.float32)
-        active_m = np.abs(adv) > 1e-6
-        norm_denom = float(w_val[active_m].mean()) if np.any(active_m) else float(w_val.mean())
-        w_val = w_val / max(1e-6, norm_denom)
-        adv = adv * w_val
-
-    if step_ticks is not None and midgame_adv_weight != 1.0:
-        mid_mask = (step_ticks >= 25) & (step_ticks <= 75)
-        w = np.where(mid_mask, float(midgame_adv_weight), 1.0).astype(np.float32)
-        active_m = np.abs(adv) > 1e-6
-        norm_denom = float(w[active_m].mean()) if np.any(active_m) else float(w.mean())
-        w = w / max(1e-6, norm_denom)
-        adv = adv * w
+        # Guarantee exact zero planet-weighted mean over active post-fork states via
+        # multiplicative positive/negative mass balancing: preserves exact sign of every
+        # winning/losing state AND preserves within-episode u_t importance ratios.
+        w_act = valid_cnts[act_indices]
+        a_act = adv[act_indices].astype(np.float64)
+        pos_m = a_act > 0.0
+        neg_m = a_act < 0.0
+        pos_mass = float((a_act[pos_m] * w_act[pos_m]).sum()) if np.any(pos_m) else 0.0
+        neg_mass = float(((-a_act[neg_m]) * w_act[neg_m]).sum()) if np.any(neg_m) else 0.0
+        if pos_mass > 1e-9 and neg_mass > 1e-9:
+            target_mass = 0.5 * (pos_mass + neg_mass)
+            a_act[pos_m] *= target_mass / pos_mass
+            a_act[neg_m] *= target_mass / neg_mass
+            adv[act_indices] = a_act.astype(np.float32)
 
     return adv
 
@@ -1948,6 +2045,8 @@ def ppo_update(
             "val_loss": 0.0,
             "aux_loss": 0.0,
             "aux_acc": 0.0,
+            "clip_frac": 0.0,
+            "kl_stopped": 0.0,
         }
 
     adv = rollout["advantages"].copy()
@@ -2032,6 +2131,7 @@ def ppo_update(
     aux_loss_acc = torch.zeros((), device=train_dev)
     aux_hits_acc = torch.zeros((), device=train_dev)
     aux_tot_acc = torch.zeros((), device=train_dev)
+    clip_frac_acc = torch.zeros((), device=train_dev)
     n_steps = 0
 
     # When D4 augmentation is already applied at rollout time (augment_d4=False),
@@ -2199,6 +2299,7 @@ def ppo_update(
                     surr1 = ratio * adv_bn
                     surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * adv_bn
                     pol_loss = -(torch.min(surr1, surr2) * valid_f).sum() / denom
+                    batch_cf = (((ratio - 1.0).abs() > clip_eps).float() * valid_f).sum() / denom
 
                     if target_kl_weight > 0.0:
                         kl_per, lkl_per, tkl_per = _decoupled_factorized_kl(
@@ -2231,6 +2332,7 @@ def ppo_update(
                     lkl_mean = logits.sum() * 0.0
                     tkl_mean = logits.sum() * 0.0
                     ent_mean = logits.sum() * 0.0
+                    batch_cf = logits.sum() * 0.0
 
                 v_loss = F.mse_loss(val.detach() if freeze_value_head else val, ret_t)
 
@@ -2276,8 +2378,17 @@ def ppo_update(
                 ent_acc = ent_acc + ent_mean.detach()
                 vl_acc = vl_acc + v_loss.detach()
                 aux_loss_acc = aux_loss_acc + aux_loss.detach()
+                clip_frac_acc = clip_frac_acc + batch_cf.detach()
                 if max_kl > 0.0 and has_valid:
-                    ep_approx_kl = ep_approx_kl + (0.5 * (new_lp - old_lp).detach().pow(2) * valid_f).sum() / denom
+                    # Rescale exact-factorized q_theta log-ratio back to un-tempered p_theta scale
+                    # so low T_l/T_t does not inflate approx_kl by 17x-44x against max_kl.
+                    dl = (new_lp - old_lp).detach()
+                    if exact_factorized_ppo:
+                        t_l_s = min(1.0, max(1e-3, float(temperature)))
+                        t_t_s = min(1.0, max(1e-3, float(target_temperature)))
+                        kl_sc = torch.where(act == 0, t_l_s, min(t_l_s, t_t_s))
+                        dl = dl * kl_sc
+                    ep_approx_kl = ep_approx_kl + (0.5 * dl.pow(2) * valid_f).sum() / denom
                 ep_steps += 1
                 n_steps += 1
                 if max_kl > 0.0 and (not value_only) and (ep_steps % 4 == 0):
@@ -2305,6 +2416,8 @@ def ppo_update(
         "val_loss": float(vl_acc.item()) / denom_steps,
         "aux_loss": float(aux_loss_acc.item()) / denom_steps,
         "aux_acc": (float(aux_hits_acc.item()) / aux_tot_val) if aux_tot_val > 0.0 else 0.0,
+        "clip_frac": float(clip_frac_acc.item()) / denom_steps,
+        "kl_stopped": 1.0 if stop_kl else 0.0,
     }
 
 
@@ -2344,6 +2457,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument("--lr", type=float, default=9e-5)
     parser.add_argument("--lr-min-ratio", type=float, default=0.20)
+    parser.add_argument("--early-lr-mult", type=float, default=1.0, help="LR multiplier for Conv1D stem, node_in, and early Transformer layers (e.g. 0.20 to preserve Soft-KD representations).")
+    parser.add_argument("--late-layers", type=int, default=3, help="Number of top Transformer layers receiving full 1.0x LR when --early-lr-mult < 1.0.")
     parser.add_argument("--clip-eps", type=float, default=0.15)
     parser.add_argument("--kl-coef", type=float, default=0.05)
     parser.add_argument("--anchor-kl-coef", type=float, default=0.025)
@@ -2370,6 +2485,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hober-eval-seed-base", type=int, default=500, help="Starting map seed for in-loop #2 Hober eval gate (use non-lockbox seeds, e.g. 25000).")
     parser.add_argument("--amp-bf16", action="store_true", help="Enable CUDA bfloat16 autocast on Transformer forward passes (Blackwell/Ampere/Ada speedup).")
     parser.add_argument("--gpu-rollouts", action="store_true", help="Run lockstep batched rollouts and 8x D4 in-loop eval in-process on --device (eliminates ~94% CPU inference bottleneck and 1-step async lag).")
+    parser.add_argument("--require-gpu-hober", action="store_true", help="Fail loudly instead of falling back to CPU workers if JAX #2 Hober initializes on CPU during --gpu-rollouts on CUDA.")
     parser.add_argument("--eval-batch", type=int, default=64, help="Lockstep batch size for --gpu-rollouts in-loop eval.")
     parser.add_argument("--grpo-episode-balance", action="store_true", help="Dr. GRPO episode-level group normalization + per-episode decision-count balancing.")
     parser.add_argument("--grpo-mask-common-prefix", action="store_true", help="Zero policy advantage on identical opening prefix ticks within each GRPO group (keeps KL/aux anchoring).")
@@ -2423,18 +2539,48 @@ def main(argv: list[str] | None = None) -> int:
         for p in m.parameters():
             p.requires_grad_(False)
 
-    if args.freeze_value_head:
-        opt_params = [
-            p for name, p in policy.named_parameters()
-            if not (name.startswith("val_attn.") or name.startswith("val_head."))
-        ]
+    n_total_layers = len(getattr(policy, "layers", []))
+    late_start = max(0, n_total_layers - max(1, int(args.late_layers)))
+    early_mult = float(args.early_lr_mult)
+    early_params: List[nn.Parameter] = []
+    late_params: List[nn.Parameter] = []
+    for name, p in policy.named_parameters():
+        if args.freeze_value_head and (name.startswith("val_attn.") or name.startswith("val_head.")):
+            continue
+        is_early = False
+        if early_mult < 1.0 - 1e-6:
+            if name.startswith(("timeline_blocks.", "timeline_conv.", "node_in.")):
+                is_early = True
+            elif name.startswith("layers."):
+                try:
+                    l_idx = int(name.split(".")[1])
+                    is_early = l_idx < late_start
+                except (IndexError, ValueError):
+                    is_early = False
+        if is_early:
+            early_params.append(p)
+        else:
+            late_params.append(p)
+    if early_params and early_mult < 1.0 - 1e-6:
+        if early_mult <= 0.0:
+            for p in early_params:
+                p.requires_grad_(False)
+            opt_groups: Any = late_params
+        else:
+            opt_groups = [
+                {"params": early_params, "lr": args.lr * early_mult},
+                {"params": late_params, "lr": args.lr},
+            ]
     else:
-        opt_params = list(policy.parameters())
-    opt = build_optimizer(opt_params, lr=args.lr, weight_decay=1e-4, use_dml=use_dml)
+        opt_groups = early_params + late_params
+    opt = build_optimizer(opt_groups, lr=args.lr, weight_decay=1e-4, use_dml=use_dml)
     val_head_params = [p for name, p in policy.named_parameters() if name.startswith("val_attn.") or name.startswith("val_head.")]
     val_opt = build_optimizer(val_head_params, lr=max(3e-4, args.lr * 10.0), weight_decay=1e-4, use_dml=use_dml)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
-        opt, T_max=max(1, args.iterations - args.value_warmup_iters), eta_min=args.lr * float(args.lr_min_ratio)
+    t_max_lr = max(1, args.iterations - args.value_warmup_iters)
+    min_r_lr = float(args.lr_min_ratio)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt,
+        lr_lambda=lambda step: min_r_lr + 0.5 * (1.0 - min_r_lr) * (1.0 + float(np.cos(np.pi * min(step, t_max_lr) / t_max_lr))),
     )
     out_path = Path(args.out)
     latest_path = out_path.with_name(out_path.stem + "_latest" + out_path.suffix)
@@ -2488,13 +2634,32 @@ def main(argv: list[str] | None = None) -> int:
         ]
 
     dev_tag = "dml" if use_dml else str(train_dev)
-    use_gpu_rollouts = bool(args.gpu_rollouts)
+    use_gpu_rollouts = bool(args.gpu_rollouts and args.two_player_only and args.no_weak_opps)
     gpu_hober = None
     gpu_pool_models: Dict[str, PlanetTimelineTransformer] = {}
     gpu_eval_anchors: Optional[List[Tuple[str, str, Optional[PlanetTimelineTransformer]]]] = None
     if use_gpu_rollouts:
         if args.hober_share > 0.0 or args.hober_eval_pairs > 0:
             gpu_hober = _get_worker_hober(prefer_gpu=(train_dev.type == "cuda"))
+            try:
+                gpu_hober.warmup_smoke()
+            except Exception as exc:
+                if args.require_gpu_hober:
+                    raise RuntimeError(f"GPU Hober warmup failed: {exc}") from exc
+                print(f"[WARN] GPU Hober warmup failed ({exc}); falling back to CPU worker pool.", flush=True)
+                use_gpu_rollouts = False
+                gpu_hober = None
+            if use_gpu_rollouts and gpu_hober is not None and train_dev.type == "cuda" and gpu_hober.backend_platform == "cpu":
+                msg = (
+                    "--gpu-rollouts on CUDA requested, but JAX #2 Hober initialized on CPU. "
+                    "Running single-threaded CPU JAX Hober would be ~10x slower; falling back to multi-CPU workers."
+                )
+                if args.require_gpu_hober:
+                    raise RuntimeError(msg)
+                print(f"[WARN] {msg}", flush=True)
+                use_gpu_rollouts = False
+                gpu_hober = None
+    if use_gpu_rollouts:
         for _, p_str, m_cpu in pinned_pool:
             m_dev = copy.deepcopy(m_cpu).to(train_dev).eval()
             for p_par in m_dev.parameters():
@@ -2855,6 +3020,7 @@ def main(argv: list[str] | None = None) -> int:
             eval_batch=args.eval_batch,
         )
         best_eval_score = ev0["eval_score"]
+        baseline_hober_wr = ev0["per_tag_2p"].get("hober")
         tag_str0 = " ".join(f"{t}={100*v:.1f}%" for t, v in ev0["per_tag_2p"].items())
         print(
             f"  [Baseline EVAL({ev0['total_games']}g)] {tag_str0} avg={100*ev0['avg_2p']:.1f}%",
@@ -3027,7 +3193,8 @@ def main(argv: list[str] | None = None) -> int:
                         f" | EVAL({ev['total_games']}g): {tag_str} avg={100*ev['avg_2p']:.1f}% "
                         f"4P={100*ev['eval_4p_wr']:.0f}%(rk={ev['eval_4p_rank']:.2f})"
                     )
-                if ev["eval_score"] >= best_eval_score:
+                hober_ok = (baseline_hober_wr is None) or (ev["per_tag_2p"].get("hober", 0.0) >= baseline_hober_wr - 1e-6)
+                if (ev["eval_score"] > best_eval_score + 1e-6) and hober_ok:
                     best_eval_score = ev["eval_score"]
                     save_best = True
                     ever_saved_best = True
@@ -3056,11 +3223,13 @@ def main(argv: list[str] | None = None) -> int:
                 if args.target_kl_weight > 0.0
                 else ""
             )
+            kl_stop_str = " [KL-STOP]" if upd.get("kl_stopped", 0.0) > 0.5 else ""
+            cf_str = f" cf={100*upd.get('clip_frac', 0.0):.1f}%"
             print(
                 f"  iter {it:2d}/{args.iterations} ({time.time()-t0:5.1f}s [roll={roll_sec:.1f}s upd={upd_sec:.1f}s]) | "
                 f"states={len(rollout['returns']):4d} | 2P={wr2:5.1f}%{boss_str}{pair_str}{stats_4p} | "
-                f"rew={mean_rew:+.2f} lr%={lrate_pct:4.1f}% kl={upd['kl']:.4f} akl={upd['anchor_kl']:.4f}{fkl_str} ent={upd['entropy']:.3f} "
-                f"vl={upd['val_loss']:.3f}{aux_str}{warm_str}{eval_str}",
+                f"rew={mean_rew:+.2f} lr%={lrate_pct:4.1f}% kl={upd['kl']:.4f} akl={upd['anchor_kl']:.4f}{fkl_str}{cf_str} ent={upd['entropy']:.3f} "
+                f"vl={upd['val_loss']:.3f}{aux_str}{warm_str}{kl_stop_str}{eval_str}",
                 flush=True,
             )
 
