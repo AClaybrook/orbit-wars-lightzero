@@ -507,3 +507,27 @@ def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
     assert out_p.is_file()
     saved = torch.load(out_p, map_location="cpu", weights_only=False)
     assert "promoted" in saved and "model_state_dict" in saved
+
+
+def test_jax_cuda13_xla_mem_fraction_env_no_conflict(monkeypatch):
+    """Ensure neither the notebook nor FastHoberSparringModel sets both XLA_CLIENT_MEM_FRACTION
+    and deprecated XLA_PYTHON_CLIENT_MEM_FRACTION (which raises ValueError in jax_plugins.xla_cuda13)."""
+    import jaxlib.xla_client as xc
+
+    nb = json.loads((REPO_ROOT / "notebooks" / "train_orbit_wars_grpo_colab.ipynb").read_text(encoding="utf-8"))
+    nb_src = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+    assert 'env["XLA_CLIENT_MEM_FRACTION"] = "0.25"' in nb_src
+    assert 'env["XLA_PYTHON_CLIENT_MEM_FRACTION"]' not in nb_src
+    assert 'env.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)' in nb_src
+
+    hs_src = (REPO_ROOT / "orbit_wars_bot" / "hober_sparring.py").read_text(encoding="utf-8")
+    assert 'setdefault("XLA_CLIENT_MEM_FRACTION"' in hs_src
+    assert 'setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION"' not in hs_src
+    assert 'pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)' in hs_src
+
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+    monkeypatch.setenv("XLA_CLIENT_MEM_FRACTION", "0.25")
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+    opts = xc.generate_pjrt_gpu_plugin_options()
+    assert abs(float(opts["memory_fraction"]) - 0.25) < 1e-6
+    assert opts["preallocate"] is False

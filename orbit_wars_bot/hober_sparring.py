@@ -218,10 +218,12 @@ class FastHoberSparringModel:
     def __init__(self, *, model_path: Path = HOBER_WEIGHTS, prefer_gpu: bool = False) -> None:
         if str(HOBER_DIR) not in sys.path:
             sys.path.insert(0, str(HOBER_DIR))
+        # Never allow deprecated XLA_PYTHON_CLIENT_MEM_FRACTION to collide with
+        # XLA_CLIENT_MEM_FRACTION (raises ValueError inside jax_plugins.xla_cuda13).
+        os.environ.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)
         if prefer_gpu:
             os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
             os.environ.setdefault("XLA_CLIENT_MEM_FRACTION", "0.25")
-            os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.25")
             # Prevent policy_server.configure_jax_env() from injecting CPU-only XLA_FLAGS
             # (which include bare intra_op_parallelism_threads=1) or pinning CPU.
             os.environ.setdefault("XLA_FLAGS", "")
@@ -230,12 +232,12 @@ class FastHoberSparringModel:
             if os.environ.get("JAX_PLATFORM_NAME", "").lower() != "cpu":
                 os.environ["JAX_PLATFORM_NAME"] = ""
         else:
-            os.environ.setdefault("JAX_PLATFORM_NAME", "cpu")
-            os.environ.setdefault("JAX_PLATFORMS", "cpu")
-            os.environ.setdefault(
-                "XLA_FLAGS",
-                "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1",
-            )
+            os.environ["JAX_PLATFORM_NAME"] = "cpu"
+            os.environ["JAX_PLATFORMS"] = "cpu"
+            if not os.environ.get("XLA_FLAGS"):
+                os.environ["XLA_FLAGS"] = (
+                    "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
+                )
         from ow_runtime.policy_server import jax_runtime, load_params
 
         self._jax, self._jnp, self._model_fn = jax_runtime()
