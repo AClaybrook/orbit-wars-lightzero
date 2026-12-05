@@ -230,3 +230,201 @@ def test_wave27_dials_and_keep_init_on_no_improve(tmp_path, monkeypatch):
     assert saved["promoted"] is False
     for k, v in m0.state_dict().items():
         assert torch.equal(saved["model_state_dict"][k], v)
+
+
+def test_eval_lockbox_batched_parity_and_4p_allin_default(tmp_path):
+    # Ensure 4p_subham no longer silently disables force_all_in (which triggered untrained frac_head)
+    src = (REPO_ROOT / "scripts" / "eval_lockbox_hober.py").read_text(encoding="utf-8")
+    assert 'args.mode != "4p_subham"' not in src
+
+    cfg = {
+        "d_model": 32,
+        "n_heads": 2,
+        "n_layers": 1,
+        "dim_ff": 64,
+        "feature_version": 2,
+        "arch_version": 3,
+        "target_cond_launch": True,
+        "tl_channels": 16,
+        "tl_blocks": 1,
+        "tl_kernel": 3,
+    }
+    torch.manual_seed(123)
+    m1 = PlanetTimelineTransformer(**cfg)
+    m2 = PlanetTimelineTransformer(**cfg)
+    p1 = tmp_path / "m1.pt"
+    p2 = tmp_path / "m2.pt"
+    torch.save({"model_config": m1.config, "model_state_dict": m1.state_dict()}, p1)
+    torch.save({"model_config": m2.config, "model_state_dict": m2.state_dict()}, p2)
+
+    j_ser = tmp_path / "ser.json"
+    j_bat = tmp_path / "bat.json"
+    common = [
+        "--checkpoints",
+        f"{p1},{p2}",
+        "--weights",
+        "0.5,0.5",
+        "--mode",
+        "2p_ckpt",
+        "--opponent-ckpt",
+        str(p1),
+        "--seed-base",
+        "25100",
+        "--games",
+        "4",
+        "--max-steps",
+        "20",
+        "--workers",
+        "1",
+        "--device",
+        "cpu",
+    ]
+    assert elh.main(common + ["--eval-batch", "1", "--json-out", str(j_ser)]) == 0
+    assert elh.main(common + ["--eval-batch", "4", "--json-out", str(j_bat)]) == 0
+
+    d_ser = json.loads(j_ser.read_text(encoding="utf-8"))
+    d_bat = json.loads(j_bat.read_text(encoding="utf-8"))
+    assert d_ser["wins"] == d_bat["wins"]
+    assert d_ser["draws"] == d_bat["draws"]
+    assert d_ser["losses"] == d_bat["losses"]
+    assert abs(d_ser["avg_steps"] - d_bat["avg_steps"]) < 1e-6
+
+
+def test_grpo_v3_credit_assignment_episode_balance_prefix_mask_and_value_focus():
+    import rl_finetune_transformer as rft
+
+    # Construct 2 episodes in the same counterfactual group:
+    # - Episode 101 (WIN, +1): 5 ticks (ticks 0..4), 10 owned planets each (50 decisions)
+    # - Episode 102 (LOSS, -1): 3 ticks (ticks 0..2), 4 owned planets each (12 decisions)
+    # Ticks 0 & 1 have IDENTICAL action_cls across both episodes; they diverge at tick 2.
+    n = 8
+    max_p = 12
+    act = np.zeros((n, max_p), dtype=np.int64)
+    act[0, 0] = 2  # ep101 t=0 (same)
+    act[1, 1] = 3  # ep101 t=1 (same)
+    act[2, 2] = 4  # ep101 t=2 (diverges!)
+    act[3, 2] = 5  # ep101 t=3
+    act[4, 2] = 6  # ep101 t=4
+
+    act[5, 0] = 2  # ep102 t=0 (same)
+    act[6, 1] = 3  # ep102 t=1 (same)
+    act[7, 2] = 0  # ep102 t=2 (diverges!)
+
+    rollout = {
+        "returns": np.zeros((n,), dtype=np.float32),
+        "group_id": np.full((n,), 7, dtype=np.int64),
+        "term_rew": np.array([1.0, 1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0], dtype=np.float32),
+        "ep_id": np.array([101, 101, 101, 101, 101, 102, 102, 102], dtype=np.int64),
+        "step_ticks": np.array([0, 1, 2, 3, 4, 0, 1, 2], dtype=np.int32),
+        "action_cls": act,
+        # Contested at tick 2 (V=0.05), already decided at tick 4 (V=0.96)
+        "ref_vals": np.array([0.0, 0.0, 0.05, 0.40, 0.96, 0.0, 0.0, -0.05], dtype=np.float32),
+    }
+    valid_cnts = np.array([10, 10, 10, 10, 10, 4, 4, 4], dtype=np.float64)
+
+    adv = rft.compute_grpo_advantages(
+        rollout,
+        valid_cnts,
+        grpo_episode_balance=True,
+        grpo_mask_common_prefix=True,
+        value_focus_alpha=0.75,
+        midgame_adv_weight=1.0,
+    )
+    # Common prefix ticks 0 & 1 must be zeroed in BOTH episodes
+    assert adv[0] == 0.0 and adv[1] == 0.0
+    assert adv[5] == 0.0 and adv[6] == 0.0
+    # Divergence tick 2 must stay active with opposite signs
+    assert adv[2] > 0.0
+    assert adv[7] < 0.0
+    # Episode balance must give shorter episode 102 stronger per-state magnitude at tick 2
+    assert abs(adv[7]) > abs(adv[2])
+    # Value-uncertainty focusing must strictly downweight garbage-time tick 4 (|V|=0.96) vs contested tick 2 (|V|=0.05)
+    assert adv[2] > adv[3] > adv[4] > 0.0
+
+
+def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
+    import rl_finetune_transformer as rft
+
+    dials = json.loads((REPO_ROOT / "configs" / "colab_wave27_dials.json").read_text(encoding="utf-8"))
+    assert dials["schema_version"] >= 3
+    assert dials["gpu_rollouts"] is True
+    assert dials["grpo_episode_balance"] is True
+    assert dials["grpo_mask_common_prefix"] is True
+    assert dials["value_focus_alpha"] >= 0.5
+    assert dials["hober_tta"] is True
+
+    cfg = {
+        "d_model": 32,
+        "n_heads": 2,
+        "n_layers": 1,
+        "dim_ff": 64,
+        "feature_version": 2,
+        "arch_version": 3,
+        "target_cond_launch": True,
+        "tl_channels": 16,
+        "tl_blocks": 1,
+        "tl_kernel": 3,
+    }
+    m0 = PlanetTimelineTransformer(**cfg)
+    init_p = tmp_path / "init.pt"
+    out_p = tmp_path / "out_gpu_roll.pt"
+    torch.save({"model_config": m0.config, "model_state_dict": m0.state_dict()}, init_p)
+
+    rc = rft.main(
+        [
+            "--init",
+            str(init_p),
+            "--out",
+            str(out_p),
+            "--iterations",
+            "1",
+            "--mirror-pairs",
+            "2",
+            "--grpo-k",
+            "2",
+            "--paired-seeds",
+            "--rollout-batch",
+            "4",
+            "--eval-batch",
+            "4",
+            "--gpu-rollouts",
+            "--grpo-episode-balance",
+            "--grpo-mask-common-prefix",
+            "--value-focus-alpha",
+            "0.75",
+            "--workers",
+            "1",
+            "--device",
+            "cpu",
+            "--ppo-epochs",
+            "1",
+            "--batch-size",
+            "16",
+            "--lr",
+            "1e-4",
+            "--factorized-sample",
+            "--exact-factorized-ppo",
+            "--decoupled-logit-tta",
+            "--freeze-value-head",
+            "--force-all-in",
+            "--two-player-only",
+            "--no-weak-opps",
+            "--hober-share",
+            "0.0",
+            "--hober-eval-pairs",
+            "0",
+            "--eval-every",
+            "1",
+            "--eval-pairs",
+            "1",
+            "--hober-eval-seed-base",
+            "25000",
+            "--keep-init-on-no-improve",
+            "--max-steps",
+            "15",
+        ]
+    )
+    assert rc == 0
+    assert out_p.is_file()
+    saved = torch.load(out_p, map_location="cpu", weights_only=False)
+    assert "promoted" in saved and "model_state_dict" in saved
