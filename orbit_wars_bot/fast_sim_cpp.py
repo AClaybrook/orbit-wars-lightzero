@@ -51,9 +51,10 @@ MAX_PLANETS_CPP = 44
 TIMELINE_HORIZON_CPP = 20
 MAX_ROUTE_ETA_CPP = 20
 
-_COMPILE_FLAGS = ("-O3", "-march=native", "-ffp-contract=off", "-shared", "-fPIC", "-std=c++17")
+_COMPILE_FLAGS = ("-O3", "-march=native", "-ffp-contract=off", "-pthread", "-shared", "-fPIC", "-std=c++17")
 _C_VP = ctypes.c_void_p
 _C_I32 = ctypes.c_int32
+_C_U32 = ctypes.c_uint32
 _C_F64 = ctypes.c_double
 
 
@@ -208,6 +209,39 @@ def _load_or_build_lib() -> Optional[ctypes.CDLL]:
         ]
         lib.orbit_solve_intercept.restype = _C_I32
 
+        lib.orbit_pool_create.argtypes = [_C_I32]
+        lib.orbit_pool_create.restype = _C_VP
+
+        lib.orbit_pool_destroy.argtypes = [_C_VP]
+        lib.orbit_pool_destroy.restype = None
+
+        lib.orbit_sim_set_init_owner_mask.argtypes = [_C_VP, _C_U32]
+        lib.orbit_sim_set_init_owner_mask.restype = None
+
+        lib.orbit_sim_schedule_comet.argtypes = [
+            _C_VP, _C_I32, _C_I32, _C_I32, _C_VP, _C_VP, _C_I32, _C_F64, _C_I32,
+        ]
+        lib.orbit_sim_schedule_comet.restype = None
+
+        lib.orbit_sim_eval_potential.argtypes = [_C_VP, _C_I32, _C_I32]
+        lib.orbit_sim_eval_potential.restype = _C_F64
+
+        lib.orbit_sim_get_last_alive.argtypes = [_C_VP, _C_VP]
+        lib.orbit_sim_get_last_alive.restype = None
+
+        lib.orbit_batch_extract_features.argtypes = [
+            _C_VP, _C_VP, _C_I32, _C_I32, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_I32, _C_I32, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+        ]
+        lib.orbit_batch_extract_features.restype = None
+
+        lib.orbit_batch_decode_and_step.argtypes = [
+            _C_VP, _C_VP, _C_I32, _C_I32, _C_I32, _C_I32,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_I32, _C_I32,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+        ]
+        lib.orbit_batch_decode_and_step.restype = None
+
         return lib
     except Exception:
         return None
@@ -215,6 +249,37 @@ def _load_or_build_lib() -> Optional[ctypes.CDLL]:
 
 _LIB: Optional[ctypes.CDLL] = _load_or_build_lib()
 HAS_ORBIT_SIM_CPP: bool = _LIB is not None
+
+
+class OrbitBatchPool:
+    """Managed C++17 std::thread worker pool for parallel batch extraction & stepping."""
+
+    def __init__(self, n_threads: int = 8) -> None:
+        self.n_threads = max(1, min(64, int(n_threads)))
+        self._handle: Optional[int] = (
+            int(_LIB.orbit_pool_create(self.n_threads)) if _LIB is not None else None
+        )
+
+    @property
+    def handle(self) -> int:
+        return int(self._handle or 0)
+
+    def close(self) -> None:
+        if self._handle and _LIB is not None:
+            _LIB.orbit_pool_destroy(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "OrbitBatchPool":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 class _TlsBuffers(threading.local):
@@ -358,11 +423,14 @@ class CppFastOrbitSim:
                 meta[pid] = (r, math.atan2(dy, dx)) if (r + float(ip[4]) < ROTATION_RADIUS_LIMIT) else None
             self._orbit_meta = meta
 
-    def __del__(self) -> None:
+    def close(self) -> None:
         h = getattr(self, "_handle", 0)
         if h and _LIB is not None:
             _LIB.orbit_sim_destroy(h)
             self._handle = 0
+
+    def __del__(self) -> None:
+        self.close()
 
     def _sync_meta(self) -> None:
         assert _LIB is not None
@@ -452,6 +520,14 @@ class CppFastOrbitSim:
             1 if done else 0,
             rew_arr.ctypes.data,
         )
+
+        init_mask = 0
+        for p in init_list:
+            ow = int(p[1])
+            if 0 <= ow < 8:
+                init_mask |= 1 << ow
+        if init_mask:
+            _LIB.orbit_sim_set_init_owner_mask(handle, init_mask)
 
         comet_specs: List[Dict[str, Any]] = []
         for g in comets:
@@ -592,6 +668,57 @@ class CppFastOrbitSim:
             episode_seed=episode_seed,
             done=False,
         )
+
+    def schedule_comets_from_seed(self) -> int:
+        """Pre-generate and register all episode comet waves natively inside C++."""
+        assert _LIB is not None
+        if self.episode_seed is None:
+            return 0
+        from orbit_wars_bot.fast_sim import generate_comet_paths
+
+        n_sched = 0
+        for spawn_step in COMET_SPAWN_STEPS:
+            if spawn_step <= self.step_count or spawn_step > self.max_steps:
+                continue
+            comet_rng = random.Random(f"orbit_wars-comet-{self.episode_seed}-{spawn_step}")
+            comet_paths = generate_comet_paths(
+                self.initial_planets,
+                self.angular_velocity,
+                spawn_step,
+                self.comet_planet_ids,
+                self.comet_speed,
+                rng=comet_rng,
+            )
+            if not comet_paths:
+                continue
+            comet_ships = min(
+                comet_rng.randint(1, 99),
+                comet_rng.randint(1, 99),
+                comet_rng.randint(1, 99),
+                comet_rng.randint(1, 99),
+            )
+            m = len(comet_paths)
+            plen = len(comet_paths[0])
+            px_arr = np.asarray([[float(pt[0]) for pt in row] for row in comet_paths], dtype=np.float64)
+            py_arr = np.asarray([[float(pt[1]) for pt in row] for row in comet_paths], dtype=np.float64)
+            _LIB.orbit_sim_schedule_comet(
+                self._handle,
+                int(spawn_step),
+                m,
+                plen,
+                px_arr.ctypes.data,
+                py_arr.ctypes.data,
+                int(comet_ships),
+                float(COMET_RADIUS),
+                int(COMET_PRODUCTION),
+            )
+            n_sched += 1
+        return n_sched
+
+    def eval_potential(self, player: int = 0, *, zero_on_done: bool = False) -> float:
+        """Evaluate heuristic state potential in C++ (exact parity with features.evaluate_state)."""
+        assert _LIB is not None
+        return float(_LIB.orbit_sim_eval_potential(self._handle, int(player), 1 if zero_on_done else 0))
 
     def clone(self) -> "CppFastOrbitSim":
         assert _LIB is not None
