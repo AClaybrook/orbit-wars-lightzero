@@ -24,16 +24,130 @@ from orbit_wars_bot.planet_transformer import (
 
 
 def test_colab_notebook_json_and_python_ast():
+    import builtins
+    import symtable
+
     nb_path = REPO_ROOT / "notebooks" / "train_orbit_wars_grpo_colab.ipynb"
     assert nb_path.is_file()
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     assert nb["nbformat"] == 4
     code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
     assert len(code_cells) == 6
+
+    defined_globals: set[str] = set(dir(builtins)) | {"__name__", "__file__"}
+
+    def _collect_targets(node: ast.AST) -> set[str]:
+        out: set[str] = set()
+        if isinstance(node, ast.Name):
+            out.add(node.id)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in node.elts:
+                out |= _collect_targets(elt)
+        elif isinstance(node, ast.Starred):
+            out |= _collect_targets(node.value)
+        return out
+
+    def _check_expr_loads(node: ast.AST, scope: set[str], cell_idx: int) -> None:
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Load) and node.id not in scope:
+                raise AssertionError(f"Cell {cell_idx + 1} references undefined symbol {node.id!r}")
+            return
+        if isinstance(node, ast.Lambda):
+            l_scope = set(scope) | {a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs}
+            if node.args.vararg:
+                l_scope.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                l_scope.add(node.args.kwarg.arg)
+            for d in node.args.defaults + [x for x in node.args.kw_defaults if x is not None]:
+                _check_expr_loads(d, scope, cell_idx)
+            _check_expr_loads(node.body, l_scope, cell_idx)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            c_scope = set(scope)
+            for gen in node.generators:
+                _check_expr_loads(gen.iter, c_scope, cell_idx)
+                c_scope |= _collect_targets(gen.target)
+                for cond in gen.ifs:
+                    _check_expr_loads(cond, c_scope, cell_idx)
+            if isinstance(node, ast.DictComp):
+                _check_expr_loads(node.key, c_scope, cell_idx)
+                _check_expr_loads(node.value, c_scope, cell_idx)
+            else:
+                _check_expr_loads(node.elt, c_scope, cell_idx)
+            return
+        for child in ast.iter_child_nodes(node):
+            _check_expr_loads(child, scope, cell_idx)
+
+    def _walk_stmts(stmts: list[ast.stmt], scope: set[str], cell_idx: int, deferred_fns: list[ast.FunctionDef]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.Import, ast.ImportFrom)):
+                for alias in st.names:
+                    scope.add((alias.asname or alias.name).split(".")[0])
+            elif isinstance(st, ast.Assign):
+                _check_expr_loads(st.value, scope, cell_idx)
+                for tgt in st.targets:
+                    if isinstance(tgt, (ast.Attribute, ast.Subscript)):
+                        _check_expr_loads(tgt, scope, cell_idx)
+                    else:
+                        scope |= _collect_targets(tgt)
+            elif isinstance(st, ast.AugAssign):
+                _check_expr_loads(st.target, scope, cell_idx)
+                _check_expr_loads(st.value, scope, cell_idx)
+                scope |= _collect_targets(st.target)
+            elif isinstance(st, ast.AnnAssign):
+                if st.value is not None:
+                    _check_expr_loads(st.value, scope, cell_idx)
+                scope |= _collect_targets(st.target)
+            elif isinstance(st, ast.FunctionDef):
+                for d in st.args.defaults + [x for x in st.args.kw_defaults if x is not None]:
+                    _check_expr_loads(d, scope, cell_idx)
+                scope.add(st.name)
+                deferred_fns.append(st)
+            elif isinstance(st, ast.For):
+                _check_expr_loads(st.iter, scope, cell_idx)
+                scope |= _collect_targets(st.target)
+                _walk_stmts(st.body, scope, cell_idx, deferred_fns)
+                _walk_stmts(st.orelse, scope, cell_idx, deferred_fns)
+            elif isinstance(st, ast.If):
+                _check_expr_loads(st.test, scope, cell_idx)
+                _walk_stmts(st.body, scope, cell_idx, deferred_fns)
+                _walk_stmts(st.orelse, scope, cell_idx, deferred_fns)
+            elif isinstance(st, ast.With):
+                for item in st.items:
+                    _check_expr_loads(item.context_expr, scope, cell_idx)
+                    if item.optional_vars is not None:
+                        scope |= _collect_targets(item.optional_vars)
+                _walk_stmts(st.body, scope, cell_idx, deferred_fns)
+            elif isinstance(st, ast.Try):
+                _walk_stmts(st.body, scope, cell_idx, deferred_fns)
+                for h in st.handlers:
+                    if h.type is not None:
+                        _check_expr_loads(h.type, scope, cell_idx)
+                    h_scope = set(scope) | ({h.name} if h.name else set())
+                    _walk_stmts(h.body, h_scope, cell_idx, deferred_fns)
+                _walk_stmts(st.orelse, scope, cell_idx, deferred_fns)
+                _walk_stmts(st.finalbody, scope, cell_idx, deferred_fns)
+            else:
+                _check_expr_loads(st, scope, cell_idx)
+
     for idx, cell in enumerate(code_cells):
         src = "".join(cell["source"])
-        ast.parse(src, filename=f"cell_{idx}")
+        tree = ast.parse(src, filename=f"cell_{idx}")
         assert src.strip()
+        deferred_fns: list[ast.FunctionDef] = []
+        _walk_stmts(tree.body, defined_globals, idx, deferred_fns)
+        # Validate every function defined in this cell only references globals already defined by end of cell
+        st_mod = symtable.symtable(src, f"cell_{idx}", "exec")
+        fn_tables = {c.get_name(): c for c in st_mod.get_children() if c.get_type() == "function"}
+        for fn in deferred_fns:
+            ft = fn_tables.get(fn.name)
+            if ft is None:
+                continue
+            for sym in ft.get_symbols():
+                if sym.is_global() and sym.is_referenced() and sym.get_name() not in defined_globals:
+                    raise AssertionError(
+                        f"Cell {idx + 1} function {fn.name!r} references undefined global {sym.get_name()!r}"
+                    )
 
 
 def test_eval_lockbox_summary_and_elo_math():
