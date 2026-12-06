@@ -416,17 +416,24 @@ def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
     import rl_finetune_transformer as rft
 
     dials = json.loads((REPO_ROOT / "configs" / "colab_wave27_dials.json").read_text(encoding="utf-8"))
-    assert dials["schema_version"] >= 4
-    assert dials["gpu_rollouts"] is True
+    assert dials["schema_version"] >= 5
+    assert dials["gpu_rollouts"] is False
+    assert dials["async_rollout"] is False
+    assert dials["grpo_k"] >= 6
+    assert dials["aux_coef"] == 0.0
+    assert dials["teacher_ema"] == 0.0
+    assert dials["midgame_start"] == 30 and dials["midgame_end"] == 95
+    assert dials["save_top_k"] >= 2
+    assert dials["reanchor_on_promote"] is True
     assert dials["grpo_episode_balance"] is True
     assert dials["grpo_mask_common_prefix"] is True
     assert dials["value_focus_alpha"] >= 0.75
     assert dials["hober_tta"] is True
     assert dials["hober_temperature"] == 0.0
     assert dials["max_steps"] >= 340
-    assert dials["base_lr"] <= 8e-6
+    assert dials["base_lr"] <= 6e-6
     assert 0.0 < dials["early_lr_mult"] < 1.0
-    assert dials["cross_round_eval_games"] >= 100
+    assert dials["cross_round_eval_games"] >= 200
 
     cfg = {
         "d_model": 32,
@@ -471,6 +478,18 @@ def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
             "0.20",
             "--late-layers",
             "2",
+            "--aux-coef",
+            "0.0",
+            "--teacher-ema",
+            "0.0",
+            "--midgame-adv-weight",
+            "1.4",
+            "--midgame-start",
+            "30",
+            "--midgame-end",
+            "95",
+            "--save-top-k",
+            "2",
             "--workers",
             "1",
             "--device",
@@ -480,7 +499,7 @@ def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
             "--batch-size",
             "16",
             "--lr",
-            "6e-6",
+            "4.5e-6",
             "--factorized-sample",
             "--exact-factorized-ppo",
             "--decoupled-logit-tta",
@@ -497,7 +516,7 @@ def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
             "--eval-pairs",
             "1",
             "--hober-eval-seed-base",
-            "25000",
+            "31000",
             "--keep-init-on-no-improve",
             "--max-steps",
             "15",
@@ -531,3 +550,121 @@ def test_jax_cuda13_xla_mem_fraction_env_no_conflict(monkeypatch):
     opts = xc.generate_pjrt_gpu_plugin_options()
     assert abs(float(opts["memory_fraction"]) - 0.25) < 1e-6
     assert opts["preallocate"] is False
+
+
+def test_unique_eval_seeds_no_duplicate_maps(monkeypatch):
+    """Verify _eval_vs_anchors_parallel uses strictly distinct seeds with balanced P0/P1 seats."""
+    import rl_finetune_transformer as rft
+
+    cfg = {
+        "d_model": 32,
+        "n_heads": 2,
+        "n_layers": 1,
+        "dim_ff": 64,
+        "feature_version": 2,
+        "arch_version": 3,
+        "target_cond_launch": True,
+        "tl_channels": 16,
+        "tl_blocks": 1,
+        "tl_kernel": 3,
+    }
+    m0 = PlanetTimelineTransformer(**cfg).eval()
+    seen_anchor = []
+    seen_hober = []
+
+    def _fake_play(policy, opp_model, **kwargs):
+        rec = (int(kwargs["seed"]), int(kwargs["hero_slot"]))
+        if kwargs.get("hober_opp") is not None:
+            seen_hober.append(rec)
+        else:
+            seen_anchor.append(rec)
+        return 1.0, 1.0
+
+    monkeypatch.setattr(rft, "_play_deterministic_eval_game", _fake_play)
+    monkeypatch.setattr(rft, "_get_worker_hober", lambda prefer_gpu=False: object())
+
+    res = rft._eval_vs_anchors_parallel(
+        cpu_policy=m0,
+        policy_path=None,
+        policy_version=0,
+        eval_anchors=[("init", "", m0)],
+        pool_exec=None,
+        seed_base=50000,
+        eval_pairs=3,
+        two_player_only=True,
+        max_steps=40,
+        force_all_in=True,
+        launch_threshold=0.53,
+        hober_eval_pairs=4,
+        hober_eval_seed_base=31000,
+        decoupled_logit_tta=True,
+    )
+    assert res["total_games"] == 14
+    assert len(seen_anchor) == 6
+    assert len({s for s, _ in seen_anchor}) == 6
+    assert sum(sl == 0 for _, sl in seen_anchor) == 3
+    assert len(seen_hober) == 8
+    assert len({s for s, _ in seen_hober}) == 8
+    assert sum(sl == 0 for _, sl in seen_hober) == 4
+
+
+def test_cpp_sim_fast_path_and_save_top_k_2(tmp_path, monkeypatch):
+    """Verify CppFastOrbitSim fast path (no py tracks/futures, planet_count) and --save-top-k 2 retention."""
+    import rl_finetune_transformer as rft
+    from orbit_wars_bot.fast_sim_cpp import CppFastOrbitSim, HAS_ORBIT_SIM_CPP
+
+    if HAS_ORBIT_SIM_CPP:
+        s_cpp = CppFastOrbitSim.from_seed(seed=1800, num_agents=2, max_steps=60)
+        assert s_cpp.planet_count(0) == 1
+        assert s_cpp.planet_count(1) == 1
+        sh_lite = s_cpp.build_shared_physics(include_py_tracks=False, include_py_futures=False)
+        sh_full = s_cpp.build_shared_physics(include_py_tracks=True, include_py_futures=True)
+        assert len(sh_lite["tracks"]) == 0 and len(sh_lite["futures"]) == 0
+        assert len(sh_full["tracks"]) > 0 and len(sh_full["futures"]) > 0
+        assert np.array_equal(sh_lite["fut_owner"], sh_full["fut_owner"])
+        assert np.array_equal(sh_lite["fut_ships"], sh_full["fut_ships"])
+
+    cfg = {
+        "d_model": 32,
+        "n_heads": 2,
+        "n_layers": 1,
+        "dim_ff": 64,
+        "feature_version": 2,
+        "arch_version": 3,
+        "target_cond_launch": True,
+        "tl_channels": 16,
+        "tl_blocks": 1,
+        "tl_kernel": 3,
+    }
+    m0 = PlanetTimelineTransformer(**cfg)
+    init_p = tmp_path / "init.pt"
+    out_p = tmp_path / "out_topk.pt"
+    top2_p = tmp_path / "out_topk_top2.pt"
+    torch.save({"model_config": m0.config, "model_state_dict": m0.state_dict()}, init_p)
+
+    # Iter 0 baseline=0.40, Iter 1=0.50 (*BEST*), Iter 2=0.60 (*BEST* -> demotes Iter 1 to _top2.pt)
+    eval_seq = iter(
+        [
+            {"per_tag_2p": {"init": 0.50, "hober": 0.40}, "avg_2p": 0.40, "eval_4p_wr": 1.0, "eval_4p_rank": 1.0, "eval_score": 0.40, "total_games": 8},
+            {"per_tag_2p": {"init": 0.50, "hober": 0.50}, "avg_2p": 0.50, "eval_4p_wr": 1.0, "eval_4p_rank": 1.0, "eval_score": 0.50, "total_games": 8},
+            {"per_tag_2p": {"init": 0.50, "hober": 0.60}, "avg_2p": 0.60, "eval_4p_wr": 1.0, "eval_4p_rank": 1.0, "eval_score": 0.60, "total_games": 8},
+        ]
+    )
+    monkeypatch.setattr(rft, "_eval_vs_anchors_parallel", lambda **kwargs: next(eval_seq))
+
+    rc = rft.main(
+        [
+            "--init", str(init_p), "--out", str(out_p),
+            "--iterations", "2", "--episodes-per-iter", "2", "--workers", "1",
+            "--device", "cpu", "--ppo-epochs", "1", "--batch-size", "8", "--lr", "1e-4",
+            "--aux-coef", "0.0", "--teacher-ema", "0.0", "--save-top-k", "2",
+            "--two-player-only", "--no-weak-opps", "--eval-every", "1", "--eval-pairs", "1",
+            "--hober-eval-seed-base", "31000", "--keep-init-on-no-improve", "--max-steps", "12",
+        ]
+    )
+    assert rc == 0
+    assert out_p.is_file() and top2_p.is_file()
+    s1 = torch.load(out_p, map_location="cpu", weights_only=False)
+    s2 = torch.load(top2_p, map_location="cpu", weights_only=False)
+    assert s1["rl_iteration"] == 2 and abs(s1["best_eval_score"] - 0.60) < 1e-6
+    assert s2["rl_iteration"] == 1 and abs(s2["best_eval_score"] - 0.50) < 1e-6

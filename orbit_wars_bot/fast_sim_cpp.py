@@ -675,7 +675,7 @@ class CppFastOrbitSim:
             for g in self._comet_specs:
                 pi_val = int(g["path_index"])
                 plen = len(g["paths"][0]) if g["paths"] else 0
-                if cur_idx < meta_c_cnt and pi_val + 1 <= plen:
+                if cur_idx < meta_c_cnt and pi_val + 1 < plen:
                     g2 = {
                         "planet_ids": g["planet_ids"][:],
                         "paths": g["paths"],
@@ -922,6 +922,11 @@ class CppFastOrbitSim:
         assert _LIB is not None
         return int(_LIB.orbit_sim_winner(self._handle))
 
+    def planet_count(self, player: int) -> int:
+        assert _LIB is not None
+        p_target = int(player)
+        return sum(1 for p in self.export_planets() if int(p[1]) == p_target)
+
     def export_planets(self) -> List[List[Any]]:
         assert _LIB is not None
         self._sync_meta()
@@ -1023,6 +1028,7 @@ class CppFastOrbitSim:
         max_horizon: int = TIMELINE_HORIZON_CPP,
         max_route_eta: int = MAX_ROUTE_ETA_CPP,
         include_py_tracks: bool = False,
+        include_py_futures: bool = True,
     ) -> Dict[str, Any]:
         """Build exact ``build_shared_planet_physics`` dict directly from C++ state."""
         assert _LIB is not None
@@ -1101,6 +1107,7 @@ class CppFastOrbitSim:
             arr_eta=arr_eta,
             max_horizon=max_horizon,
             include_py_tracks=include_py_tracks,
+            include_py_futures=include_py_futures,
         )
 
 
@@ -1129,6 +1136,7 @@ def _assemble_shared_physics_dict(
     arr_eta: np.ndarray,
     max_horizon: int,
     include_py_tracks: bool,
+    include_py_futures: bool = True,
 ) -> Dict[str, Any]:
     n = len(planets)
     planet_ids = [int(p[0]) for p in planets]
@@ -1162,11 +1170,7 @@ def _assemble_shared_physics_dict(
             xr = tr_x_list[i]
             yr = tr_y_list[i]
             tracks[pid] = [None if math.isnan(xv) else (xv, yv) for xv, yv in zip(xr, yr)]
-        fo_list = fut_owner.tolist()
-        fs_list = fut_ships.tolist()
-        for i in range(n):
-            futures.append(tuple(zip(fo_list[i], fs_list[i])))
-    elif n > 0:
+    if include_py_futures and n > 0:
         fo_list = fut_owner.tolist()
         fs_list = fut_ships.tolist()
         for i in range(n):
