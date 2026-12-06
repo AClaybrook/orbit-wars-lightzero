@@ -99,6 +99,8 @@ def test_colab_notebook_json_and_python_ast():
                     _check_expr_loads(st.value, scope, cell_idx)
                 scope |= _collect_targets(st.target)
             elif isinstance(st, ast.FunctionDef):
+                for dec in st.decorator_list:
+                    _check_expr_loads(dec, scope, cell_idx)
                 for d in st.args.defaults + [x for x in st.args.kw_defaults if x is not None]:
                     _check_expr_loads(d, scope, cell_idx)
                 scope.add(st.name)
@@ -813,4 +815,88 @@ def test_wave29_tier_aware_gpu_rollouts_dials_and_notebook():
     assert resolve(dials, "l4") is True
     assert resolve({**dials, "gpu_rollouts": True}, "g4") is True
     assert resolve({**dials, "gpu_rollouts": False}, "l4") is False
+
+
+def test_wave29_github_state_branch_persistence_roundtrip(tmp_path):
+    """End-to-end test of orphan colab/wave29-state sync + restore against a local bare git remote."""
+    import contextlib
+    import os
+    import shutil
+    import stat
+    import subprocess
+    import tempfile
+
+    dials = json.loads((REPO_ROOT / "configs" / "colab_wave27_dials.json").read_text(encoding="utf-8"))
+    assert dials["persist_state_branch"] is True
+    assert dials["state_branch"] == "colab/wave29-state"
+    assert dials["track_a_rounds"] == 3
+
+    nb = json.loads((REPO_ROOT / "notebooks" / "train_orbit_wars_grpo_colab.ipynb").read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    cell3_src = "".join(code_cells[2]["source"])
+    cell4_src = "".join(code_cells[3]["source"])
+    assert "eval_seed_start=31000" in cell4_src and "eval_seed_start=36000" in cell4_src
+
+    tree = ast.parse(cell3_src)
+    wanted = {
+        "_resolve_github_token",
+        "_git_auth_env",
+        "restore_wave29_state_from_github",
+        "sync_wave29_state_to_github",
+    }
+    fn_nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
+    assert len(fn_nodes) == 4
+    ns = {
+        "os": os,
+        "stat": stat,
+        "shutil": shutil,
+        "subprocess": subprocess,
+        "tempfile": tempfile,
+        "contextlib": contextlib,
+        "Path": Path,
+        "REPO_URL": "",
+        "STATE_PERSIST_CKPTS": ("gen29a_grpo_best.pt", "gen29b_grpo_best.pt"),
+    }
+    exec(compile(ast.Module(body=fn_nodes, type_ignores=[]), "<cell3>", "exec"), ns)
+
+    bare_remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare_remote)], check=True)
+
+    drive_vm1 = tmp_path / "vm1_drive"
+    (drive_vm1 / "outputs").mkdir(parents=True)
+    (drive_vm1 / "checkpoints").mkdir(parents=True)
+    (drive_vm1 / "outputs" / "wave29_state.json").write_text(json.dumps({"tracks": {"track_a_gen25": {"last_completed_round": 2, "any_promoted": True}}}), encoding="utf-8")
+    (drive_vm1 / "outputs" / "lockbox_v6_gen25_pure.json").write_text('{"wins": 87, "games": 200}\n', encoding="utf-8")
+    (drive_vm1 / "checkpoints" / "gen29a_grpo_best.pt").write_bytes(b"BEST_A_V1")
+    (drive_vm1 / "checkpoints" / "gen29a_grpo_r1_winner.pt").write_bytes(b"TEMP_SHOULD_NOT_PUSH")
+
+    ok1 = ns["sync_wave29_state_to_github"](
+        "colab/wave29-state", drive_vm1, "track_a_r2", enabled=True, repo_url=str(bare_remote), require_token=False
+    )
+    assert ok1 is True
+
+    # Overwrite with second snapshot and confirm orphan single-commit history (count == 1)
+    (drive_vm1 / "checkpoints" / "gen29a_grpo_best.pt").write_bytes(b"BEST_A_V2")
+    ok2 = ns["sync_wave29_state_to_github"](
+        "colab/wave29-state", drive_vm1, "track_a_r3", enabled=True, repo_url=str(bare_remote), require_token=False
+    )
+    assert ok2 is True
+    n_commits = int(
+        subprocess.check_output(
+            ["git", "--git-dir", str(bare_remote), "rev-list", "--count", "refs/heads/colab/wave29-state"],
+            text=True,
+        ).strip()
+    )
+    assert n_commits == 1
+
+    # Simulate fresh post-disconnect VM restoring into an empty DRIVE_DIR
+    drive_vm2 = tmp_path / "vm2_drive"
+    restored = ns["restore_wave29_state_from_github"]("colab/wave29-state", drive_vm2, repo_url=str(bare_remote))
+    assert restored is True
+    assert (drive_vm2 / "checkpoints" / "gen29a_grpo_best.pt").read_bytes() == b"BEST_A_V2"
+    assert not (drive_vm2 / "checkpoints" / "gen29a_grpo_r1_winner.pt").exists()
+    st_restored = json.loads((drive_vm2 / "outputs" / "wave29_state.json").read_text(encoding="utf-8"))
+    assert st_restored["tracks"]["track_a_gen25"]["last_completed_round"] == 2
+    assert json.loads((drive_vm2 / "outputs" / "lockbox_v6_gen25_pure.json").read_text(encoding="utf-8"))["wins"] == 87
+
 

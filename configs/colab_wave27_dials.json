@@ -17,7 +17,7 @@
   "run_phase0_baselines": true,
   "run_track_a": true,
   "run_track_b": true,
-  "track_a_rounds": 2,
+  "track_a_rounds": 3,
   "track_b_rounds": 2,
   "track_a_base_lr": 4.5e-06,
   "track_a_temp": 0.24,
@@ -67,5 +67,7 @@
   "min_4p_wins": 7,
   "stage2_4p_games": 16,
   "run_final_lockbox": true,
-  "push_telemetry_branch": true
+  "push_telemetry_branch": true,
+  "persist_state_branch": true,
+  "state_branch": "colab/wave29-state"
 }
