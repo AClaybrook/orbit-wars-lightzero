@@ -695,3 +695,45 @@ This log tracks calibrated **Kaggle-equivalent Elo** estimates (anchored against
 - **Key Takeaway & Promotion Decision:**
   - **`checkpoints/planet_rollout_gen26.pt` (`1.27M`, `fv=2`) archived** (cutting composite KL by `51.0%` and 2P value MSE by `16–19%` vs `Gen 24/25`); the overfit scratch `gen26_value_best.pt` was not archived, and `checkpoints/planet_transformer_best.pt` stays on **`Gen 24 Pure`** as the top single checkpoint (`Gen 25 Pure` at `checkpoints/planet_transformer_gen25_kd.pt`).
   - **2-model `Gen 24 + Gen 25` decoupled-logit pure ensembling (`ens_24_25_5050`) is the clear Wave 26 winner**: it beat single-checkpoint `Gen 24 Pure` across **all 4** 50-game blocks on the much harder `Lockbox200_v6` slice (**`84` vs `69`, `+7.5 pp / +55.3 Elo`**) and by **`+3.00 pp / +21.1 Elo` over `400g`**, while running cleanly at `109–120 ms` mean (`145–171 ms` p95) in 1T inference with **`8–0–0` (`100.0%`)** 4P FFA. By contrast, `H=16` single-root lookahead search (`170/400`) brought no gain over pure `Gen 24` (`172/400`) at `~3×` the latency.
+
+---
+
+## Generation 27 — First Colab L4 Counterfactual GRPO Audit & Regression Forensics (2026-12-04)
+
+- **Infrastructure (`PR #63` / `b30adcb`):**
+  - Added CUDA `bf16` GRPO notebook (`notebooks/train_orbit_wars_grpo_colab.ipynb`), parallel Lockbox200 evaluator (`scripts/eval_lockbox_hober.py`), and live remote dials (`configs/colab_wave27_dials.json`).
+- **Colab L4 Run (`3` rounds × `12` iters from `Gen 24 Pure`, `12` CPUs, `3.67h`):**
+  - Lockbox400 (`v6 + v7`) regressed: `gen27_grpo_pure (R3)` scored `170/400 (42.50%, 1,747.6 Elo)` vs in-run `gen24_pure` `179/400 (44.75%, 1,763.5 Elo)` (`-2.25 pp`), `20g` mirror `8–0–12 (40.0%)`, `ens_24_27_5050` `171/400 (42.75%)`, `ens_24_25_27` `178/400 (44.50%)`.
+- **Root-Cause Audit & Fixes Carried Into Wave 28 (`PR #65`, `PR #66`, `PR #67`):**
+  - Identified 4 root causes of the Wave 27 regression: (1) noisy flat terminal `±1` GRPO credit across long/garbage-time trajectories without common-prefix masking or Dr. GRPO episode balancing, (2) overly hot `lr=1.0e-5` / `T_l=0.35` / `max_steps=260` truncating late games, (3) coupled `log(p)/T` Hober sparring sampling collapsing to `97.6%` HOLD at low temperature, and (4) `eval_lockbox_hober.py` silently disabling `force_all_in` on `4p_subham` (invoking `Gen 24`'s untrained `--skip-frac` `frac_head`, dropping 4P FFA from `8–0–0` to `6–0–2`).
+  - Kept `checkpoints/planet_transformer_best.pt` on `Gen 24 Pure` and did not archive `gen27_grpo_r3`.
+
+---
+
+## Generation 28 — Blackwell G4 Surgical GRPO v3 Breakthrough (`170/400 = 42.50%`, `+41.8` Elo Over `Gen 24 Pure`, `15–0–5` Mirror) (2026-12-05)
+
+- **Infrastructure & GRPO v3 Algorithm (`PR #65`, `PR #66`, `PR #67`):**
+  - **PyTorch + JAX CUDA13 GPU Co-Residency:** Batched lockstep GPU rollouts & FP32-TF32 GPU Lockbox evaluator (`--gpu-rollouts`, `--eval-batch 64`, `FastHoberSparringModel(prefer_gpu=True)` with `XLA_CLIENT_MEM_FRACTION=0.25`, `XLA_PYTHON_CLIENT_PREALLOCATE=false`, `build_hober_lightweight_state`, and `warmup_smoke()`).
+  - **Surgical GRPO v3 (`scripts/rl_finetune_transformer.py`):** Post-fork common-prefix masking (`--grpo-mask-common-prefix`), Dr. GRPO episode decision balancing (`--grpo-episode-balance`), `t >= 35` value-uncertainty focusing (`--value-focus-alpha 0.85`), multiplicative positive/negative mass centering (exact zero planet-weighted mean with zero sign flips), 2-group cosine LR (`--early-lr-mult 0.20 --late-layers 3`), deterministic `#2 Hober` sparring (`--hober-tta --hober-temperature 0.0`), `max_steps=360`, strict `>` eval promotion with `hober_wr >= baseline_hober_wr` (`0.85` Hober weight), and a fresh `100g` unseen cross-round FP32 Hober gate (`seeds 28000–28099`).
+  - **4P FFA Fix:** Preserved `force_all_in=True` on `4p_subham`, restoring `8–0–0 (100.0%, AvgRank=1.00)` across every contender.
+- **Blackwell G4 (`NVIDIA RTX PRO 6000`, 102 GB VRAM, 48 CPUs) Training Summary (`2.63h` total, `3` rounds × `14` iters × `256` ep/iter):**
+  - **Round 1 (`lr=6.0e-6`, `T_l=0.26`, `eval_seed=25000`):** Early-stopped at `iter 6` (`patience=3`) vs hot baseline (`56.2%`); rejected cleanly (`no_eval_gain`).
+  - **Round 2 (`lr=4.5e-6`, `T_l=0.24`, `eval_seed=26000`) — `*PROMOTED*`:** Best at `iter 6` (`akl=0.00089`, `kl=0.00070`, `cf=0.9%`, `lr%=34.0%`, `aux=96.5%`, `val_head` delta `= 0.0`, top relative weight deltas strictly in late heads: `aux_future_head` `1.2–1.3%`, `tgt_head_weights` `1.22%`, `launch_ctx_head` `0.69%`).
+    - Fresh `100g` unseen FP32 Hober gate (`28000–28099`): **`50–0–50 (50.00%, Elo 1,800.1)`** vs `Gen 24 Pure`'s `43–0–57 (43.00%, Elo 1,751.1)` (**`+7.00 pp / +49.0 Elo`**, winning both 50g blocks `24/26` vs `19/24`).
+    - `4P FFA` gate (`400–407`): **`8–0–0 (100.00%, AvgRank=1.00, avg_t=146.5)`**.
+  - **Round 3 (`lr=3.375e-6`, `T_l=0.22`, `eval_seed=27000`, warm-started from `R2`):** Improved in-loop (`46.9%` vs `39.1%`), scored `45–0–55 (45.00%)` on unseen100 (`+2.0 pp` above `Gen 24 Pure`, behind `R2`'s `50.00%`); rejected cleanly by the unseen cross-round gate, preserving `gen28_grpo_r2.pt`.
+- **Held-Out 400-Game Lockbox Showdown (`Lockbox200_v6` `1800–1999` + Brand-New Untouched `Lockbox200_v7` `2000–2199`, `8× D4 @ 0.53` vs `4×-TTA #2 Hober Malloc [1800.1]`):**
+
+  | Contender | `Lockbox200_v6` (`1800–1999`) | Block Splits (`v6`) | `Lockbox200_v7` (`2000–2199`) | Block Splits (`v7`) | Combined `400g` (`1800–2199`) | Anchored Elo | `4P FFA` (`400–407`) | Solo 1T CPU mean / p95 |
+  |---|---|---|---|---|---|---|---|---|
+  | `Gen 24 Pure` (`gen24_kd`) | `74–0–126 (37.0%)` | `18 / 23 / 19 / 14` (`P0=39 P1=35`) | `73–0–127 (36.5%)` | `14 / 23 / 10 / 26` (`P0=36 P1=37`) | `147/400 (36.75%)` | `1,705.8` | `8–0–0 (1.00)` | `41.4 / 50.5 ms` |
+  | `ens_24_25_5050` *(prev top 2-model)* | `83–0–117 (41.5%)` | `22 / 20 / 18 / 23` (`P0=40 P1=43`) | `84–0–116 (42.0%)` | `23 / 23 / 13 / 25` (`P0=42 P1=42`) | `167/400 (41.75%)` | `1,742.2` (`+36.4`) | `8–0–0 (1.00)` | `78.6 / 100.0 ms` |
+  | **`Gen 28 GRPO Pure` (`*NEW BEST 1M*`)** | **`82–0–118 (41.0%)`** | **`22 / 23 / 20 / 17`** (`P0=47 P1=35`) | **`88–0–112 (44.0%)`** | **`20 / 25 / 22 / 21`** (`P0=48 P1=40`) | **`170/400 (42.50%)`** | **`1,747.6` (`+41.8`)** | **`8–0–0 (1.00)`** | **`39.8 / 50.6 ms`** |
+  | `ens_24_28_5050` *(2-model)* | **`85–0–115 (42.5%)`** | `21 / 23 / 21 / 20` (`P0=52 P1=33`) | `85–0–115 (42.5%)` | `21 / 23 / 13 / 28` (`P0=44 P1=41`) | `170/400 (42.50%)` | `1,747.6` (`+41.8`) | `8–0–0 (1.00)` | `80.1 / 100.3 ms` |
+  | **`ens_24_25_28` *(3-model high mark)*** | `84–0–116 (42.0%)` | `17 / 25 / 22 / 20` (`P0=46 P1=38`) | `87–0–113 (43.5%)` | `18 / 24 / 17 / 28` (`P0=49 P1=38`) | **`171/400 (42.75%)`** | **`1,749.4` (`+43.6`)** | **`8–0–0 (1.00)`** | `120.0 / 150.0 ms` |
+
+- **Direct `20g` Mirror (`990–1009`) & 500-Game Totals:**
+  - `Gen 28 GRPO Pure` vs `Gen 24 Pure`: **`15–0–5 (75.0%)`** (`P0=6/10, P1=9/10`, `avg_t=215.7`).
+  - Across all **500 completely held-out games** vs `#2 Hober` (`unseen100` + `v6` + `v7`), `Gen 28 GRPO Pure` scored **`220/500 (44.00%)`** vs `Gen 24 Pure`'s **`190/500 (38.00%)`** (**`+30` games / `+6.00 pp`, `z > +3.3`**), winning all 3 independent slices (`+7.0 pp`, `+4.0 pp`, `+7.5 pp`) and **6 of 8** Lockbox blocks (1 tie, 1 loss).
+  - Note on `v6`/`v7` absolute calibration: `Lockbox200_v6` (`1800–1999`) is a harder seed draw (matching Wave 26 official Kaggle `Lockbox200_v6` where `Gen 24 Pure` scored `69/200 = 34.5%` and `ens_24_25_5050` scored `84/200 = 42.0%`; local 50g CPU parity check on `1950–1999` confirmed `15/50` CPU == `14/50` GPU == `15/50` Wave 26).
+- **Promotion Decision:** **`Gen 28 GRPO Pure` decisively promoted to [`checkpoints/planet_transformer_best.pt`](../checkpoints/planet_transformer_best.pt)** and archived at `checkpoints/planet_transformer_gen28_grpo.pt` (`Gen 24 Pure` remains archived at `checkpoints/planet_transformer_gen24_kd.pt`). As a **single `39.8 ms` 1T CPU model**, `Gen 28 GRPO Pure` beat `Gen 24 Pure` by **`+5.75 pp / +41.8 Elo`** on `400g` Lockbox, beat the previous top 2-model ensemble `ens_24_25_5050` (`167/400`) at half the latency, crushed `Gen 24 Pure` `15–0–5` in mirrors, and held `8–0–0` (`100.0%`) in 4P FFA.
