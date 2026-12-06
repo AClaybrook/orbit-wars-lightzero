@@ -42,6 +42,7 @@ if str(REPO_ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from orbit_wars_bot.fast_sim import FastOrbitSim  # noqa: E402
+from orbit_wars_bot.fast_sim_cpp import CppFastOrbitSim, HAS_ORBIT_SIM_CPP  # noqa: E402
 from orbit_wars_bot.planet_transformer import (  # noqa: E402
     EDGE_FEAT_DIM,
     PLANET_FEAT_DIM,
@@ -67,12 +68,10 @@ def _configure_worker() -> None:
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)
     os.environ["JAX_PLATFORM_NAME"] = "cpu"
     os.environ["JAX_PLATFORMS"] = "cpu"
-    os.environ.setdefault(
-        "XLA_FLAGS",
-        "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1",
-    )
+    os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1"
     torch.set_num_threads(1)
 
 
@@ -175,12 +174,18 @@ def _get_opponent_ckpt_agent(
     return ag
 
 
-def _act_pt_with_shared(agent: Any, obs_player: Dict[str, Any], shared_phys: Dict[str, Any], max_speed: float) -> List[List[float]]:
+def _act_pt_with_shared(
+    agent: Any,
+    obs_player: Optional[Dict[str, Any]],
+    shared_phys: Dict[str, Any],
+    max_speed: float,
+    player: Optional[int] = None,
+) -> List[List[float]]:
     if isinstance(agent, EnsemblePlanetTransformerAgent):
         enc_by_fv = {}
         for fv in sorted({a.feature_version for a in agent.agents}):
             enc_by_fv[fv] = extract_planet_features(
-                obs_player, max_speed=max_speed, feature_version=fv, shared_physics=shared_phys
+                obs_player, player=player, max_speed=max_speed, feature_version=fv, shared_physics=shared_phys
             )
         base_enc = enc_by_fv[agent.agents[0].feature_version]
         if not base_enc.planet_ids or not np.any(base_enc.owned_mask):
@@ -197,6 +202,7 @@ def _act_pt_with_shared(agent: Any, obs_player: Dict[str, Any], shared_phys: Dic
 
     enc = extract_planet_features(
         obs_player,
+        player=player,
         max_speed=max_speed,
         feature_version=agent.feature_version,
         shared_physics=shared_phys,
@@ -333,22 +339,24 @@ def _predict_single_agent_tta_batch(
 
 def _act_pt_batch_with_shared(
     agent: Any,
-    obs_list: Sequence[Dict[str, Any]],
+    obs_list: Sequence[Optional[Dict[str, Any]]],
     shared_phys_list: Sequence[Dict[str, Any]],
     max_speeds: Sequence[float],
     *,
+    players: Optional[Sequence[int]] = None,
     amp_bf16: bool = False,
 ) -> List[List[List[float]]]:
     """Batched TTA inference + C++ intercept decoding for single or ensemble PT agents."""
     m = len(obs_list)
     if m == 0:
         return []
+    pl_list: Sequence[Optional[int]] = players if players is not None else [None] * m
     if isinstance(agent, EnsemblePlanetTransformerAgent):
         fvs = sorted({a.feature_version for a in agent.agents})
         encs_by_fv: Dict[int, List[EncodedPlanetState]] = {
             fv: [
-                extract_planet_features(obs, max_speed=spd, feature_version=fv, shared_physics=sh)
-                for obs, sh, spd in zip(obs_list, shared_phys_list, max_speeds)
+                extract_planet_features(obs, player=pl, max_speed=spd, feature_version=fv, shared_physics=sh)
+                for obs, pl, sh, spd in zip(obs_list, pl_list, shared_phys_list, max_speeds)
             ]
             for fv in fvs
         }
@@ -414,8 +422,8 @@ def _act_pt_batch_with_shared(
         return out_moves
 
     encs = [
-        extract_planet_features(obs, max_speed=spd, feature_version=agent.feature_version, shared_physics=sh)
-        for obs, sh, spd in zip(obs_list, shared_phys_list, max_speeds)
+        extract_planet_features(obs, player=pl, max_speed=spd, feature_version=agent.feature_version, shared_physics=sh)
+        for obs, pl, sh, spd in zip(obs_list, pl_list, shared_phys_list, max_speeds)
     ]
     active = [i for i, e in enumerate(encs) if e.planet_ids and np.any(e.owned_mask)]
     out_moves = [[] for _ in range(m)]
@@ -478,34 +486,49 @@ def _run_batched_eval(
     )
 
     rows: List[Dict[str, Any]] = []
+    use_cpp = bool(HAS_ORBIT_SIM_CPP)
     batch_sz = max(1, int(eval_batch))
     for b0 in range(0, len(tasks), batch_sz):
         chunk = tasks[b0 : b0 + batch_sz]
         m = len(chunk)
-        sims = [FastOrbitSim.from_seed(seed=int(t[1]), num_agents=2, max_steps=int(t[11])) for t in chunk]
+        if use_cpp:
+            sims: List[Any] = [CppFastOrbitSim.from_seed(seed=int(t[1]), num_agents=2, max_steps=int(t[11])) for t in chunk]
+        else:
+            sims = [FastOrbitSim.from_seed(seed=int(t[1]), num_agents=2, max_steps=int(t[11])) for t in chunk]
         cand_slots = [int(t[2]) for t in chunk]
         lats: List[List[float]] = [[] for _ in range(m)]
         done = [s.done for s in sims]
 
         while not all(done):
             active = [i for i in range(m) if not done[i]]
-            cand_obs: List[Dict[str, Any]] = []
-            opp_obs: List[Dict[str, Any]] = []
+            cand_obs: List[Optional[Dict[str, Any]]] = []
+            opp_obs: List[Optional[Dict[str, Any]]] = []
+            cand_pls: List[int] = []
+            opp_pls: List[int] = []
             sh_list: List[Dict[str, Any]] = []
             spds: List[float] = []
             for idx in active:
                 sim = sims[idx]
-                obs_p0 = sim.to_observation(player=0)
-                sh = build_shared_planet_physics(obs_p0, max_speed=sim.ship_speed)
                 cs = cand_slots[idx]
                 oslot = 1 - cs
-                cand_obs.append(obs_p0 if cs == 0 else {**obs_p0, "player": cs})
-                opp_obs.append(obs_p0 if oslot == 0 else {**obs_p0, "player": oslot})
+                if use_cpp:
+                    sh = sim.build_shared_physics(include_py_tracks=False, include_py_futures=False)
+                    cand_obs.append(None)
+                    opp_obs.append(None)
+                else:
+                    obs_p0 = sim.to_observation(player=0)
+                    sh = build_shared_planet_physics(obs_p0, max_speed=sim.ship_speed, include_py_tracks=False)
+                    cand_obs.append(obs_p0 if cs == 0 else {**obs_p0, "player": cs})
+                    opp_obs.append(obs_p0 if oslot == 0 else {**obs_p0, "player": oslot})
+                cand_pls.append(cs)
+                opp_pls.append(oslot)
                 sh_list.append(sh)
                 spds.append(sim.ship_speed)
 
             t0 = time.perf_counter()
-            cand_moves = _act_pt_batch_with_shared(cand, cand_obs, sh_list, spds, amp_bf16=amp_bf16)
+            cand_moves = _act_pt_batch_with_shared(
+                cand, cand_obs, sh_list, spds, players=cand_pls, amp_bf16=amp_bf16
+            )
             dt_per_game_ms = ((time.perf_counter() - t0) * 1000.0) / max(1, len(active))
 
             if hober is not None:
@@ -523,7 +546,9 @@ def _run_batched_eval(
                 )
             else:
                 assert opp_pt is not None
-                opp_moves = _act_pt_batch_with_shared(opp_pt, opp_obs, sh_list, spds, amp_bf16=amp_bf16)
+                opp_moves = _act_pt_batch_with_shared(
+                    opp_pt, opp_obs, sh_list, spds, players=opp_pls, amp_bf16=amp_bf16
+                )
 
             for pos, idx in enumerate(active):
                 cs = cand_slots[idx]
@@ -588,20 +613,29 @@ def _run_one_game(task: Tuple[Any, ...]) -> Dict[str, Any]:
         else None
     )
 
-    sim = FastOrbitSim.from_seed(seed=seed, num_agents=num_players, max_steps=max_steps)
-    cfg_dict = sim.to_config()
+    use_cpp = bool(HAS_ORBIT_SIM_CPP and mode != "4p_subham")
+    if use_cpp:
+        sim: Any = CppFastOrbitSim.from_seed(seed=seed, num_agents=num_players, max_steps=max_steps)
+        cfg_dict = None
+    else:
+        sim = FastOrbitSim.from_seed(seed=seed, num_agents=num_players, max_steps=max_steps)
+        cfg_dict = sim.to_config()
     last_alive = [0] * num_players
     latencies_ms: List[float] = []
 
     while not sim.done:
-        obs_p0 = sim.to_observation(player=0)
-        shared_phys = build_shared_planet_physics(obs_p0, max_speed=sim.ship_speed)
+        if use_cpp:
+            obs_p0 = None
+            shared_phys = sim.build_shared_physics(include_py_tracks=False, include_py_futures=False)
+        else:
+            obs_p0 = sim.to_observation(player=0)
+            shared_phys = build_shared_planet_physics(obs_p0, max_speed=sim.ship_speed, include_py_tracks=False)
         actions: List[List[List[float]]] = []
         for pid in range(num_players):
-            obs_pid = obs_p0 if pid == 0 else {**obs_p0, "player": pid}
+            obs_pid = None if obs_p0 is None else (obs_p0 if pid == 0 else {**obs_p0, "player": pid})
             if pid == cand_slot:
                 t0 = time.perf_counter()
-                mv = _act_pt_with_shared(cand, obs_pid, shared_phys, sim.ship_speed)
+                mv = _act_pt_with_shared(cand, obs_pid, shared_phys, sim.ship_speed, player=pid)
                 latencies_ms.append((time.perf_counter() - t0) * 1000.0)
             elif hober is not None:
                 from orbit_wars_bot.hober_sparring import build_hober_lightweight_state
@@ -615,9 +649,9 @@ def _run_one_game(task: Tuple[Any, ...]) -> Dict[str, Any]:
                     temperature=0.0,
                 )[0]
             elif opp_pt is not None:
-                mv = _act_pt_with_shared(opp_pt, obs_pid, shared_phys, sim.ship_speed)
+                mv = _act_pt_with_shared(opp_pt, obs_pid, shared_phys, sim.ship_speed, player=pid)
             else:
-                assert subham is not None
+                assert subham is not None and obs_pid is not None
                 mv = subham(obs_pid, cfg_dict) or []
             actions.append(mv)
         sim.step(actions)
