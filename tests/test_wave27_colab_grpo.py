@@ -417,7 +417,9 @@ def test_rl_finetune_gpu_rollouts_and_grpo_v3_smoke(tmp_path):
 
     dials = json.loads((REPO_ROOT / "configs" / "colab_wave27_dials.json").read_text(encoding="utf-8"))
     assert dials["schema_version"] >= 5
-    assert dials["gpu_rollouts"] is False
+    assert dials["gpu_rollouts"] is None
+    assert dials["gpu_rollouts_g4"] is False
+    assert dials["gpu_rollouts_l4"] is True
     assert dials["async_rollout"] is False
     assert dials["grpo_k"] >= 6
     assert dials["aux_coef"] == 0.0
@@ -668,3 +670,33 @@ def test_cpp_sim_fast_path_and_save_top_k_2(tmp_path, monkeypatch):
     s2 = torch.load(top2_p, map_location="cpu", weights_only=False)
     assert s1["rl_iteration"] == 2 and abs(s1["best_eval_score"] - 0.60) < 1e-6
     assert s2["rl_iteration"] == 1 and abs(s2["best_eval_score"] - 0.50) < 1e-6
+
+
+def test_wave29_tier_aware_gpu_rollouts_dials_and_notebook():
+    """Ensure L4 (12-CPU) resolves gpu_rollouts=True with rbatch=64 while G4 (48-CPU) uses CPU workers."""
+    dials = json.loads((REPO_ROOT / "configs" / "colab_wave27_dials.json").read_text(encoding="utf-8"))
+    assert dials["schema_version"] == 5
+    assert dials["gpu_rollouts"] is None
+    assert dials["gpu_rollouts_g4"] is False
+    assert dials["gpu_rollouts_l4"] is True
+    assert dials["rollout_batch_gpu"] == 64
+    assert dials["rollout_batch_cpu"] == 6
+    assert "rollout_batch" not in dials
+
+    nb = json.loads((REPO_ROOT / "notebooks" / "train_orbit_wars_grpo_colab.ipynb").read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    cell4_src = "".join(code_cells[3]["source"])
+    cell5_src = "".join(code_cells[4]["source"])
+    assert "def resolve_gpu_rollouts(" in cell4_src
+    assert "s2_lockbox_flags" in cell5_src
+
+    tree = ast.parse(cell4_src)
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "resolve_gpu_rollouts")
+    ns = {"HAS_CUDA": True, "HOBER_GPU_OK": True, "GPU_ROLLOUTS": True}
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<cell4>", "exec"), ns)
+    resolve = ns["resolve_gpu_rollouts"]
+    assert resolve(dials, "g4") is False
+    assert resolve(dials, "l4") is True
+    assert resolve({**dials, "gpu_rollouts": True}, "g4") is True
+    assert resolve({**dials, "gpu_rollouts": False}, "l4") is False
+
